@@ -36,6 +36,8 @@ constexpr uint64_t kPpcTimebaseHz = 25'000'000ULL;
 
 constexpr uintptr_t kUserVirtBase = 0x10000000; // Segment 1 (SR1)
 constexpr size_t    kUserVirtSize = 4 * 1024 * 1024;
+constexpr size_t    kFbApertureSize = 1024 * 1024;
+constexpr uintptr_t kApertureEnd = kUserVirtBase + kUserVirtSize + kFbApertureSize;
 constexpr size_t    kMaxAspaces = 16;
 
 // 64 KiB Book-S Hashed Page Table (1024 PTEGs x 8 PTEs x 8 bytes = 65536 bytes).
@@ -149,7 +151,7 @@ void aspace_destroy(hal::AspaceId aspace) {
             g_htab[i + 1] = 0;
         }
     }
-    for (uint32_t va = kUserVirtBase; va < kUserVirtBase + kUserVirtSize; va += 4096) {
+    for (uint32_t va = kUserVirtBase; va < kApertureEnd; va += 4096) {
         asm volatile("tlbie %0" : : "r"(va) : "memory");
     }
     asm volatile("eieio; tlbsync; sync" ::: "memory");
@@ -159,7 +161,8 @@ void aspace_destroy(hal::AspaceId aspace) {
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     if (aspace == 0 || aspace > kMaxAspaces) return false;
     if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
+    if (va < kUserVirtBase || va >= kApertureEnd) return false;
+    if (va >= kUserVirtBase + kUserVirtSize && flags != 0 && !(flags & hal::kMapDevice)) return false;
 
     const uint32_t vsid = aspace * 31u, page_idx = (static_cast<uint32_t>(va) >> 12) & 0xFFFFu;
     const uint32_t api = (static_cast<uint32_t>(va) >> 22) & 0x3Fu, hash0 = (vsid ^ page_idx) & 0x3FFu;
@@ -582,6 +585,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .net_irq = 0,
         .arch_name = "ppc",
         .platform_name = "mac99",
+        .fb_vsize = kFbApertureSize,
     };
 
     kern_main(ops, boot);

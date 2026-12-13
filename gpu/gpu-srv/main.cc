@@ -11,7 +11,9 @@
 namespace {
 
 uintptr_t shm_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+#if defined(__mips__)
+    return 0x0000001000200000ULL; // SGI IP32 has a 4 MiB user window.
+#elif __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001018000000ULL;
 #elif defined(__i386__)
     return 0x18000000U;
@@ -20,7 +22,7 @@ uintptr_t shm_va_base() {
 #endif
 }
 
-#if (__SIZEOF_POINTER__ == 8 && !defined(__sparc__)) || defined(__i386__)
+#if (__SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)) || defined(__i386__)
 constexpr size_t kFbShmMaxBytes = 65536u;
 constexpr uintptr_t kFbShmStride = 65536u;
 #else
@@ -35,7 +37,7 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
     if (g_shm_va[shm_id] == 0) {
         const uintptr_t va = shm_va_base() + static_cast<uintptr_t>(shm_id) * kFbShmStride;
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, 0, 0, 200)) != 0) {
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmMap, shm_id, va, kFbShmMaxBytes, 0, 200)) != 0) {
             return nullptr;
         }
         g_shm_va[shm_id] = va;

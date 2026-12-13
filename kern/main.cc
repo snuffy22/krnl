@@ -3345,9 +3345,6 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const bool is_intel  = (d.vendor == abi::kPciVendIntel && d.bar2_addr != 0);
                     const hal::PhysAddr fb_pa = static_cast<hal::PhysAddr>(is_intel ? d.bar2_addr : map_bar) & ~0xFFFULL;
                     const bool use_hires = ((is_matrox || is_radeon || is_intel) && g_boot->fb_vsize >= 4096u);
-                    const hal::VirtAddr fb_va = use_hires
-                        ? (g_boot->user_vbase + g_boot->user_vsize)
-                        : (g_boot->user_vbase + 0x40000u);
                     size_t fb_pages = d.virtio.valid ? 4u : 80u;
                     if (use_hires) {
                         const uint32_t fb_bar_size = is_intel ? d.bar_sizes[2] : d.bar_sizes[0];
@@ -3356,6 +3353,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         fb_pages = vram_bytes / 4096u;
                         if (!is_intel) info.bar0_size = vram_bytes;
                     }
+                    // Even a small Bochs framebuffer can cover the driver's own ELF image.
+                    const hal::VirtAddr fb_va = g_boot->fb_vsize >= fb_pages * 4096u
+                        ? (g_boot->user_vbase + g_boot->user_vsize)
+                        : (g_boot->user_vbase + 0x40000u);
                     for (size_t p = 0; p < fb_pages; ++p) {
                         if (!g_hal->aspace_map_page(t->aspace, fb_va + p * 4096u, fb_pa + p * 4096u,
                                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
