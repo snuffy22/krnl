@@ -5766,7 +5766,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         char wcid[16]{};
         shm_rd(w_clone, wcid, sizeof(wcid));
         int32_t w_ctl = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+#if defined(KRNL_INTERACTIVE) || defined(KRNL_GUI)
         wr_str(w_ctl, "connect 10.0.2.2!80");
+#else
+        // QEMU's guestfwd sink accepts the test payload without a host listener.
+        wr_str(w_ctl, "connect 10.0.2.100!80");
+#endif
         int32_t w_data = open_retry(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(w_data, "GET / HTTP/1.0");
         char wctl_st[64]{};

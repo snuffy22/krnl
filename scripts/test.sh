@@ -240,7 +240,7 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "wire_tcp=1 tx=14" && ! echo "${sh_out}" | grep -Eq "wire_tcp=1 tx=14"; then
+        if ! echo "${out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14\)" && ! echo "${sh_out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14\)"; then
             echo "FAIL (${arch}): missing real wire IPv4/TCP segment output"
             echo "--- Full output ---"
             echo "${out}"
@@ -259,7 +259,7 @@ for arch in "${TARGETS[@]}"; do
             "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1" \
             "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok" \
             "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[2-9]" \
-            "wire_tcp=1 tx=14" \
+            "state=ESTABLISHED wire_tcp=1 tx=14\)" \
             "virtio-blk\(.*virtio-net\("
         do
             if ! grep -Eq "${netpat}" <<<"${out}" && ! grep -Eq "${netpat}" <<<"${sh_out}"; then
@@ -301,7 +301,7 @@ make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 e1k_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
-    -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
+    -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
@@ -309,7 +309,7 @@ for pat in \
     '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
     '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
-    'wire_tcp=1 tx=14' \
+    'state=ESTABLISHED wire_tcp=1 tx=14\)' \
     '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:56 tx=OK\)' \
     '\[sh\] exit 0'
 do
