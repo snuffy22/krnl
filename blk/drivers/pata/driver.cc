@@ -350,7 +350,13 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Allocate 4 KiB contiguous <4 GiB DMA page for BMIDE PRDT + sector bounce buffer if BAR4 BMIDE is present.
     if (d.bm_base != 0u) {
         uint64_t pa = 0;
-        const uintptr_t va = blk_dma_va_base();
+        // PATA can be the second disk in blk-srv. Keep its page below the
+        // +1 MiB device mappings, away from the first disk's DMA queues.
+#if defined(__x86_64__)
+        constexpr uintptr_t va = 0x00000010000F0000ULL;
+#else
+        constexpr uintptr_t va = 0x100F0000u;
+#endif
         abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096u, 0, 115);
         sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
         if (usr::ring_call(ring, sqe) == 0 && pa != 0 && pa + 4096u <= 0xFFFFFFFFULL) {

@@ -765,7 +765,14 @@ struct Ext2Fs {
         wr_le32(raw + 28, 0);
     }
 
-    uint32_t dir_lookup(uint32_t dir_ino, const char* name, size_t nlen) {
+    // A symlink target may live in a recursive lookup's temporary buffer.
+    struct MissingLeaf {
+        uint32_t parent = 0;
+        char name[128];
+        size_t len = 0;
+    };
+
+    uint32_t dir_lookup(uint32_t dir_ino, const char* name, size_t nlen, MissingLeaf* missing = nullptr) {
         uint8_t ino_raw[128];
         if (!read_inode(dir_ino, ino_raw)) return 0;
         if ((rd_le16(ino_raw + 0) & 0xF000u) != 0x4000u) return 0;
@@ -774,13 +781,16 @@ struct Ext2Fs {
         static uint8_t dbuf[4096];
         for (uint32_t b = 0; b < nblks; ++b) {
             const uint32_t phys = get_inode_block(ino_raw, b);
-            if (phys == 0 || !read_block(phys, dbuf)) continue;
+            if (phys == 0 || !read_block(phys, dbuf)) {
+                missing = nullptr;
+                continue;
+            }
             uint32_t off = 0;
             while (off + 8 <= block_size) {
                 const uint32_t e_ino = rd_le32(dbuf + off);
                 const uint16_t rec_len = rd_le16(dbuf + off + 4);
                 const uint8_t e_nlen = dbuf[off + 6];
-                if (rec_len < 8 || off + rec_len > block_size) break;
+                if (rec_len < 8 + e_nlen || off + rec_len > block_size) break;
                 if (e_ino != 0 && e_nlen == nlen) {
                     bool eq = true;
                     for (size_t i = 0; i < nlen; ++i) {
@@ -790,6 +800,13 @@ struct Ext2Fs {
                 }
                 off += rec_len;
             }
+            if (off != block_size) missing = nullptr;
+        }
+        // Only a complete directory search can authorize a new entry.
+        if (missing && nlen <= sizeof(missing->name)) {
+            missing->parent = dir_ino;
+            missing->len = nlen;
+            for (size_t i = 0; i < nlen; ++i) missing->name[i] = name[i];
         }
         return 0;
     }
@@ -956,7 +973,7 @@ struct Ext2Fs {
     }
 
     uint32_t resolve_path(const char* rel, size_t rlen, bool follow_final = true,
-                          uint32_t start_ino = kExt2RootIno, int depth = 0) {
+                          MissingLeaf* missing = nullptr, uint32_t start_ino = kExt2RootIno, int depth = 0) {
         if (depth > 8) return 0;
         uint32_t cur = start_ino;
         size_t p = 0;
@@ -966,7 +983,9 @@ struct Ext2Fs {
             size_t start = p;
             while (p < rlen && rel[p] != '/') ++p;
             const uint32_t parent = cur;
-            cur = dir_lookup(parent, rel + start, p - start);
+            // Follow final links to their creation site, never create an intermediate component.
+            MissingLeaf* leaf = p == rlen ? missing : nullptr;
+            cur = dir_lookup(parent, rel + start, p - start, leaf);
             if (cur == 0) return 0;
             uint8_t sraw[128];
             if ((p < rlen || follow_final) && read_inode(cur, sraw) && (rd_le16(sraw) & 0xF000u) == 0xA000u) {
@@ -981,7 +1000,7 @@ struct Ext2Fs {
                     tp += 5;
                     tl -= 5;
                 }
-                cur = resolve_path(tp, tl, true, target_root, depth + 1);
+                cur = resolve_path(tp, tl, true, leaf, target_root, depth + 1);
                 if (cur == 0) return 0;
             }
         }
@@ -1326,31 +1345,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                        rel[4] == 't' && rel[5] == 'f' && rel[6] == 's') {
                 reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kStatFsFid);
             } else {
-                uint32_t ino = fs.resolve_path(rel, rlen);
-                bool existed = (ino != 0);
-                if (ino == 0 && (msg.file_offset & abi::kOpenCreate) != 0) {
-                    uint32_t parent_ino = 0;
-                    const char* leaf = nullptr;
-                    size_t leaf_len = 0;
-                    if (fs.resolve_parent(rel, rlen, &parent_ino, &leaf, &leaf_len)) {
-                        const uint32_t nino = fs.alloc_inode();
-                        if (nino != 0) {
-                            uint8_t raw[128]{};
-                            const uint32_t now = read_rtc_epoch(ring);
-                            wr_le16(raw, 0x8000u | abi::creation_mode(msg.file_offset, 0644u));
-                            wr_le16(raw + 2, msg.client_uid);
-                            wr_le16(raw + 24, msg.client_gid);
-                            wr_le32(raw + 8, now);     // i_atime
-                            wr_le32(raw + 12, now);    // i_ctime
-                            wr_le32(raw + 16, now);    // i_mtime
-                            wr_le16(raw + 26, 1u);     // i_links_count = 1
-                            if (fs.is_ext4) Ext2Fs::ext4_init_inode_extents(raw);
-                            if (fs.write_inode(nino, raw) &&
-                                fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 1u)) {
-                                ino = nino;
-                            } else {
-                                fs.free_inode(nino);
-                            }
+                Ext2Fs::MissingLeaf missing;
+                const bool create = (msg.file_offset & abi::kOpenCreate) != 0;
+                uint32_t ino = fs.resolve_path(rel, rlen, true, create ? &missing : nullptr);
+                const bool existed = (ino != 0);
+                if (ino == 0 && missing.parent != 0) {
+                    const uint32_t nino = fs.alloc_inode();
+                    if (nino != 0) {
+                        uint8_t raw[128]{};
+                        const uint32_t now = read_rtc_epoch(ring);
+                        wr_le16(raw, 0x8000u | abi::creation_mode(msg.file_offset, 0644u));
+                        wr_le16(raw + 2, msg.client_uid);
+                        wr_le16(raw + 24, msg.client_gid);
+                        wr_le32(raw + 8, now);     // i_atime
+                        wr_le32(raw + 12, now);    // i_ctime
+                        wr_le32(raw + 16, now);    // i_mtime
+                        wr_le16(raw + 26, 1u);     // i_links_count = 1
+                        if (fs.is_ext4) Ext2Fs::ext4_init_inode_extents(raw);
+                        if (fs.write_inode(nino, raw) &&
+                            fs.dir_add_entry(missing.parent, nino, missing.name, missing.len, 1u)) {
+                            ino = nino;
+                        } else {
+                            fs.free_inode(nino);
                         }
                     }
                 }
@@ -1603,30 +1619,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     while (*p == ' ') ++p;
                     if (*p != '\0') {
                         const size_t plen = usr::cstr_len(p);
-                        uint32_t ino = fs.resolve_path(p, plen);
+                        Ext2Fs::MissingLeaf missing;
+                        const uint32_t ino = fs.resolve_path(p, plen, true, &missing);
                         const uint32_t now = read_rtc_epoch(ring);
-                        if (ino == 0) {
-                            uint32_t parent_ino = 0;
-                            const char* leaf = nullptr;
-                            size_t leaf_len = 0;
-                            if (fs.resolve_parent(p, plen, &parent_ino, &leaf, &leaf_len)) {
-                                const uint32_t nino = fs.alloc_inode();
-                                if (nino != 0) {
-                                    uint8_t raw[128]{};
-                                    wr_le16(raw + 0, 0x81A4u);
-                                    wr_le32(raw + 8, now);
-                                    wr_le32(raw + 12, now);
-                                    wr_le32(raw + 16, now);
-                                    wr_le16(raw + 26, 1u);
-                                    if (fs.write_inode(nino, raw) &&
-                                        fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 1u)) {
-                                        ok_ctl = true;
-                                    } else {
-                                        fs.free_inode(nino);
-                                    }
+                        if (ino == 0 && missing.parent != 0) {
+                            const uint32_t nino = fs.alloc_inode();
+                            if (nino != 0) {
+                                uint8_t raw[128]{};
+                                wr_le16(raw + 0, 0x81A4u);
+                                wr_le32(raw + 8, now);
+                                wr_le32(raw + 12, now);
+                                wr_le32(raw + 16, now);
+                                wr_le16(raw + 26, 1u);
+                                if (fs.write_inode(nino, raw) &&
+                                    fs.dir_add_entry(missing.parent, nino, missing.name, missing.len, 1u)) {
+                                    ok_ctl = true;
+                                } else {
+                                    fs.free_inode(nino);
                                 }
                             }
-                        } else {
+                        } else if (ino != 0) {
                             uint8_t raw[128];
                             if (fs.read_inode(ino, raw)) {
                                 wr_le32(raw + 8, now);

@@ -179,8 +179,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
-    // Make the disk-backed utilities available to the interactive shell.
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
+    // Give the disk service time to publish its mount before starting the shell.
+    // A missing disk must still leave an interactive console.
+    if (daemons[3].pid >= 0) {
+        for (unsigned attempt = 0; attempt < 50; ++attempt) {
+            const int32_t fd = open_retry(ring, "/ext2/bin", abi::kOpenRead, 8);
+            if (fd >= 0) {
+                (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
+                                                       static_cast<uint32_t>(fd), 0, 0, 0, 11));
+                break;
+            }
+            sleep_ms(ring, 20);
+        }
+    }
 #endif
 
 #ifdef KRNL_GUI
