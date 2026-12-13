@@ -851,6 +851,17 @@ $(USER_DIR)/ext2_fetch.elf: user/ext2bin/fetch.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/ext2bin/fetch.cc -o $(USER_DIR)/ext2_fetch.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_fetch.o $(LIBC_LIB)
 
+RIVR_RUNTIME_DEPS := \
+	rivr/build/rivr \
+	rivr/lib/sys/krnl.rv \
+	rivr/lib/krnl/std/io.rv \
+	rivr/lib/krnl/std/sys.rv \
+	rivr/lib/krnl/std/fs.rv \
+	rivr/lib/krnl/std/net.rv \
+	rivr/lib/krnl/std/termios.rv \
+	rivr/lib/krnl/std/signal.rv \
+	rivr/lib/krnl/std/proc.rv
+
 KRNL_RIVR_TOOLS := cryptotest httpget nslookup ping tftp vmmtest httpsget aplay
 
 $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%.rv $(RIVR_RUNTIME_DEPS) rivr/lib/std/crypto/chacha.rv rivr/lib/std/crypto/tls13.rv
@@ -862,17 +873,6 @@ RIVR_TOOLS := \
 	gzip head hexdump kill ln ls mkdir mount mv nc ps rm rmdir scp sed sh \
 	sleep sort ssh sshd stat sync tail tar tee telnet top touch tr tree \
 	true umount uname uniq unzip vi wc
-
-RIVR_RUNTIME_DEPS := \
-	rivr/build/rivr \
-	rivr/lib/sys/krnl.rv \
-	rivr/lib/krnl/std/io.rv \
-	rivr/lib/krnl/std/sys.rv \
-	rivr/lib/krnl/std/fs.rv \
-	rivr/lib/krnl/std/net.rv \
-	rivr/lib/krnl/std/termios.rv \
-	rivr/lib/krnl/std/signal.rv \
-	rivr/lib/krnl/std/proc.rv
 
 $(RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
