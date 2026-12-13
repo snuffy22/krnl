@@ -2000,6 +2000,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     wbuf[wlen] = '\0';
 
                     if (id < kMaxConns && kind == 2) { // ctl
+                        reply_status = static_cast<int32_t>(wlen);
                         uint8_t ip[4]{};
                         uint8_t ip6[16]{};
                         uint16_t port = 0;
@@ -2174,6 +2175,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = static_cast<int32_t>(wlen);
                         }
                     } else if (id < kMaxConns && kind == 3 && table[id].state == ConnState::kEstablished) { // data
+                        reply_status = static_cast<int32_t>(wlen);
                         if (!is_udp && table[id].peer_id >= 0 && table[id].peer_id < static_cast<int32_t>(kMaxConns)) {
                             NetConn& peer = table[table[id].peer_id];
                             size_t space = (sizeof(peer.rx_buf) - 1 > peer.rx_len)
@@ -2182,6 +2184,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             size_t copy_n = wlen < space ? wlen : space;
                             for (size_t i = 0; i < copy_n; ++i) peer.rx_buf[peer.rx_len + i] = wbuf[i];
                             peer.rx_len += copy_n;
+                            reply_status = static_cast<int32_t>(copy_n);
                             peer.rx_buf[peer.rx_len] = '\0';
                             table[id].seq += static_cast<uint32_t>(copy_n);
                             table[id].tx_bytes += static_cast<uint32_t>(copy_n);
@@ -2215,6 +2218,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 table[id].seq += static_cast<uint32_t>(seg_len);
                                 table[id].tx_bytes += static_cast<uint32_t>(seg_len);
                                 sent += seg_len;
+                                reply_status = static_cast<int32_t>(sent);
                                 if (got_reply && rplen > 0) {
                                     if (rseq == table[id].ack) {
                                         table[id].rx_len += rplen;
@@ -2275,6 +2279,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 table[id].seq += static_cast<uint32_t>(seg_len);
                                 table[id].tx_bytes += static_cast<uint32_t>(seg_len);
                                 sent += seg_len;
+                                reply_status = static_cast<int32_t>(sent);
                                 if (got_reply && rplen > 0) {
                                     if (rseq == table[id].ack) {
                                         table[id].rx_len += rplen;
@@ -2571,7 +2576,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 ip_in[ilen] = '\0';
                 uint8_t target_ip[4]{};
-                if (ok && gw_ready && parse_ipv4_str(ip_in, ilen, target_ip)) {
+                const bool gateway = sub_eq(ip_in, ilen, "gateway");
+                if (ok && gw_ready && (gateway || parse_ipv4_str(ip_in, ilen, target_ip))) {
+                    if (gateway) {
+                        for (size_t k = 0; k < 4; ++k) target_ip[k] = dev.gw_ip[k];
+                    }
                     uint8_t target_mac[6]{};
                     bool same_subnet = true;
                     for (size_t k = 0; k < 4; ++k) {
@@ -2603,6 +2612,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         ppos = usr::append_str(ping_str, ppos, " icmp_timeout");
                         ping_str[ppos] = '\0';
                     }
+                } else {
+                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                                                       static_cast<uint32_t>(abi::kErrInval), 105));
+                    continue;
                 }
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
                                                    static_cast<uint32_t>(msg.len), 105));
@@ -2803,6 +2816,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 (void)ep_mac;
             }
             size_t n = usr::cstr_len(src);
+            const bool shm_read = msg.shm_id != 0 && msg.op == static_cast<uint32_t>(abi::OpCode::kRead);
+            if (shm_read && !is_dns_q) {
+                const size_t off = (msg.file_offset < n) ? msg.file_offset : n;
+                src += off;
+                n -= off;
+            }
             if (n > msg.len) n = msg.len;
             uint32_t rstat = static_cast<uint32_t>(abi::kErrOk);
             uintptr_t raddr = 0;

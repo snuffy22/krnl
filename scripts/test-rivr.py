@@ -54,6 +54,16 @@ def test_guest(command):
                     raise RuntimeError(f"{line}: missing {pattern!r}\n{body[-1200:]!r}")
             return body
 
+        def check_df(args, path, header):
+            body = check("/ext2/bin/df" + args, header)
+            name = re.escape(path)
+            row = re.search(rb"\n" + name + rb" +(\d+) +(\d+) +(\d+) +\d+% " + name + rb"\n", body)
+            if not row:
+                raise RuntimeError(f"missing df row for {path!r}: {body!r}")
+            total, used, available = map(int, row.groups())
+            if not total or used + available != total:
+                raise RuntimeError(f"inconsistent df counters: {row.group()!r}")
+
         def check_tabs(prefix, *lines):
             send(prefix)
             for line in lines:
@@ -117,6 +127,15 @@ def test_guest(command):
             check("cmp /ext2/bin/true /ext2/block")
             check("dd if=/ext2/bin/awk of=/ext2/block bs=8192 count=1", b"8192 bytes copied")
             check("/ext2/bin/stat /ext2/block", rb"Size: 8192\b")
+            check_df("", b"/", b"1K-blocks")
+            check_df(" -i /fs", b"/fs", b"Inodes")
+            check_df(" /ext2", b"/ext2", b"1K-blocks")
+            check_df(" -i /ext2/etc/hostname", b"/ext2/etc/hostname", b"Inodes")
+            check("/ext2/bin/df /ext2/missing", codes=(1,))
+            check("/ext2/bin/df /ext2other", codes=(1,))
+            check("/ext2/bin/ping invalid", b"ping: request failed", codes=(1,))
+            check("/ext2/bin/ps -p 0 -o comm --no-headers", rb"\ninit\n")
+            check("/ext2/bin/top -b -n 1", rb"top - up", rb"Tasks:")
             check("diff /ext2/etc/hello.txt /ext2/etc/hostname", b"1c1", codes=(1,))
             check("diff -u /ext2/etc/hostname /ext2/etc/hello.txt | diffstat",
                   b"1 file changed", codes=(1, 0))

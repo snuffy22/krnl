@@ -14,9 +14,14 @@ fn isize cstr_len(*u8 s) {
 fn isize main(isize argc, **u8 argv) {
     if argc >= 2 {
         i64 wfd = open("/net/ping", O_WRONLY, 0);
-        if wfd >= 0 {
-            write(wfd, argv[1], cstr_len(argv[1]) as i64);
-            close(wfd);
+        if (wfd < 0)
+            return 1;
+        i64 len = cstr_len(argv[1]) as i64;
+        i64 sent = write(wfd, argv[1], len);
+        close(wfd);
+        if (len == 0 || sent != len) {
+            print("ping: request failed");
+            return 1;
         }
     }
     i64 fd = open("/net/ping");
