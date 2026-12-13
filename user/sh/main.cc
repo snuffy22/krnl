@@ -1764,7 +1764,7 @@ static const char* g_ctl_path = "/dev/consctl";
         const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenRead);
         if (fd < 0) return;
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(cap - 1), 0, 210);
-        rd.flags = abi::kSqeFlagShm;
+        rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
         usr::ring_call(ring, rd);
@@ -1820,7 +1820,7 @@ static const char* g_ctl_path = "/dev/consctl";
         shm_buf[2560] = '\0';
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0,
                                     static_cast<uint32_t>(cap - 1), 0, 216);
-        rd.flags = abi::kSqeFlagShm;
+        rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
         usr::ring_call(ring, rd);
@@ -2118,7 +2118,7 @@ static const char* g_ctl_path = "/dev/consctl";
     auto net_rd = [&](int32_t fd, char* out, size_t cap) {
         shm_buf[2560] = '\0';
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(cap - 1), 0, 232);
-        rd.flags = abi::kSqeFlagShm;
+        rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
         usr::ring_call(ring, rd);
@@ -5715,7 +5715,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             buf[0] = '\0';
             abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0,
                                         static_cast<uint32_t>(max_len - 1), 0, 51);
-            rd.flags = abi::kSqeFlagShm;
+            rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
             rd.aux[0] = shm_id;
             rd.offset = 2560;
             usr::ring_call(ring, rd);
