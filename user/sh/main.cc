@@ -4253,17 +4253,25 @@ static const char* g_ctl_path = "/dev/consctl";
     } else if (cmd_eq(cmd, "ls /")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/");
     } else if (cmd_eq(cmd, "mounts")) {
-        const int32_t mfd = usr::p9_open(ring, "/proc/mounts", abi::kOpenRead);
+        const int32_t mfd = open_retry(ring, "/proc/mounts", abi::kOpenRead);
         if (mfd >= 0) {
-            char mbuf[384];
-            const int32_t n = usr::p9_read(ring, mfd, mbuf, sizeof(mbuf) - 1);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(mfd), 0, 0, 0, 70));
-            if (n > 0) {
-                mbuf[n] = '\0';
-                sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
-                sh_print(ring, cons_fd, shm_id, shm_buf, mbuf);
-                sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
+            char chunk[384];
+            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(mfd),
+                                        0, sizeof(chunk) - 1, 0, 70);
+            rd.flags = abi::kSqeFlagShm;
+            rd.aux[0] = shm_id;
+            rd.offset = 2560;
+            for (;;) {
+                const int32_t n = ring_call_retry(ring, rd);
+                if (n <= 0 || static_cast<size_t>(n) >= sizeof(chunk)) break;
+                for (int32_t i = 0; i < n; ++i) chunk[i] = shm_buf[rd.offset + i];
+                chunk[n] = '\0';
+                if (rd.aux[1] == 0) sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
+                sh_print(ring, cons_fd, shm_id, shm_buf, chunk);
+                rd.aux[1] += static_cast<uint32_t>(n);
+                if (static_cast<uint32_t>(n) < rd.len) break;
             }
+            usr::close(ring, mfd);
         }
     } else if (cmd_eq(cmd, "ls /fs") || cmd_eq(cmd, "ls /fs/")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");

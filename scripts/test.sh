@@ -27,11 +27,12 @@ for arch in "${TARGETS[@]}"; do
         "\[kern\] spawned task #4 \(net-srv\)" \
         "\[kern\] spawned task #5 \(tmpfs-srv\)" \
         "\[kern\] spawned task #7 \(sh\)" \
-        "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
+        "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated(, /dev/ttyS0\.\.)?\)" \
         '\[sh\] \$ ls' \
         '\[sh\] boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/' \
         '\[sh\] \$ mounts' \
-        '/dev/cons.*/proc/mounts' \
+        'cons-srv /dev/cons devfs rw 0 0' \
+        '^proc /proc procfs ro 0 0' \
         '\[sh\] \$ cat /dev/bus' \
         '\[sh\] cons\(kind=' \
         '\[sh\] \$ cat /etc/motd' \
