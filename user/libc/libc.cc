@@ -593,7 +593,7 @@ ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
     return -1;
 }
 
-ssize_t write(int fd, const void* buf, size_t count) {
+static ssize_t write_once(int fd, const void* buf, size_t count) {
     int target_fd = fd;
     if (count == 0) return 0;
     int32_t r = 0;
@@ -650,6 +650,22 @@ ssize_t write(int fd, const void* buf, size_t count) {
         }
     }
     return static_cast<ssize_t>(r);
+}
+
+ssize_t write(int fd, const void* buf, size_t count) {
+    // Inherited stdout/stderr can be pipes, which take a user address rather than SHM.
+    if ((fd != 1 && fd != 2) || g_fd_paths[fd][0] != '\0' || count == 0)
+        return write_once(fd, buf, count);
+    const auto* data = static_cast<const uint8_t*>(buf);
+    size_t done = 0;
+    while (done < count) {
+        const size_t left = count - done;
+        const size_t chunk = left < sizeof(abi::IpcMsg::data) ? left : sizeof(abi::IpcMsg::data);
+        const ssize_t n = write_once(fd, data + done, chunk);
+        if (n <= 0) return done ? static_cast<ssize_t>(done) : n;
+        done += static_cast<size_t>(n);
+    }
+    return static_cast<ssize_t>(done);
 }
 
 int close(int fd) {

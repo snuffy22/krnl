@@ -120,6 +120,9 @@ def test_guest(command):
             check("comm /ext2/etc/hostname /ext2/etc/hostname", rb"\t\tkrnl\n")
             check("echo /ext2/etc/hello.txt | cpio -o -F /ext2/b.cpio")
             check("cpio -t -F /ext2/b.cpio", rb"/ext2/etc/hello\.txt\n")
+            check("/ext2/bin/lspci > /ext2/pci.txt")
+            check("/ext2/bin/cmp /dev/pci /ext2/pci.txt")
+            check("/ext2/bin/lspci | /ext2/bin/cmp /dev/pci -", codes=(0, 0))
             check("/ext2/bin/date -d @86400 +%F", b"1970-01-02")
             check("/ext2/bin/date +%s", rb"\n[1-9]\d{9}\n")
             # Cross the runtime's SHM chunk boundary and preserve embedded NULs.
