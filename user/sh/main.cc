@@ -2316,8 +2316,12 @@ static const char* g_ctl_path = "/dev/consctl";
     if (capture) {
         size_t got = 0;
         int again = 0;
-        while (got + 1 < out_cap) {
-            const int32_t n = usr::read(ring, p[0], out_buf + got, out_cap - 1 - got);
+        // Retain a bounded prefix, but drain through EOF so the child can finish writing.
+        char discard[128];
+        for (;;) {
+            const size_t room = out_cap - 1 - got;
+            const int32_t n = usr::read(ring, p[0], room ? out_buf + got : discard,
+                                        room ? room : sizeof(discard));
             if (n == abi::kErrAgain) {
                 if (++again >= 20000) break;
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 251));
@@ -2325,7 +2329,7 @@ static const char* g_ctl_path = "/dev/consctl";
             }
             if (n <= 0) break;
             again = 0;
-            got += static_cast<size_t>(n);
+            if (room) got += static_cast<size_t>(n);
         }
         out_buf[got] = '\0';
         usr::close(ring, p[0]);
