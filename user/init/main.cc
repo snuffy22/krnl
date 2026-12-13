@@ -9,6 +9,9 @@ namespace {
 uintptr_t init_shm_va() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000090000ULL;
+#elif defined(__powerpc__)
+    // mac99 has a 4 MiB user window starting at 0x10000000.
+    return 0x10090000U;
 #else
     return 0x18000000U;
 #endif
