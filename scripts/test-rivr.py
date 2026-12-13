@@ -144,6 +144,16 @@ def test_guest(command):
             check("/ext2/bin/test -L /ext2/etc/l")
             check("readlink /ext2/etc/l", rb"\nhello\.txt\n")
             check("realpath /ext2/etc/l", rb"\n/ext2/etc/hello\.txt\n")
+            # A create through a dangling link belongs at its resolved target.
+            check("/ext2/bin/ln -s target /ext2/tmp/alias")
+            check("echo value > /ext2/tmp/alias", codes=())
+            check("cat /ext2/tmp/target", rb"\[sh\] value\n", codes=())
+            check("readlink /ext2/tmp/alias", rb"\ntarget\n")
+            check("/ext2/bin/ln -s absent/child /ext2/tmp/broken")
+            check("echo x > /ext2/tmp/broken", b"no such file or directory", codes=())
+            entries = check("ls /ext2/tmp", codes=()).split()
+            if entries.count(b"alias") != 1 or entries.count(b"broken") != 1:
+                raise RuntimeError(f"unexpected symlink entries: {entries!r}")
             check("echo abc | rev", b"cba")
             check("echo hello | sed 's/hello/rivr/'", rb"\brivr\n")
             check("shasum /ext2/etc/hello.txt", b"64e78521aaf93efdab58e838bf8b88a0d2af73ca")
