@@ -74,6 +74,8 @@ def test_guest(command):
                 raise RuntimeError(f"ls exceeded the console width: {listing!r}")
             count = len(listing.partition(b"[sh] ")[2].split())
             check("ls /ext2/bin | wc -l", rb"pipeline_out=\s*%d\b" % count, codes=(0, 0))
+            check("true && ls /fs/missing || echo failed", b"ENOENT", rb"\[sh\] failed\n", codes=())
+            check("false || ls / && echo listed", rb"\[sh\] listed\n", codes=())
             check_tabs(b"ls /", b"ls /boot/", b"ls /dev/", b"ls /etc/", b"ls /ext2/")
             check_tabs(b"ls /b", b"ls /boot/", b"ls /boot/init")
             check_tabs(b"ls /ext2/bin/x", b"ls /ext2/bin/xargs", b"ls /ext2/bin/xxd", b"ls /ext2/bin/xargs")

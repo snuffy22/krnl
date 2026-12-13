@@ -747,7 +747,7 @@ int32_t read_listing(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ch
     return n;
 }
 
-void list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
+int32_t list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
     static constexpr char prefix[] = "[sh] ";
     static char line[sizeof(prefix) + kListingBytes + 1];
     size_t pos = usr::append_str(line, 0, prefix);
@@ -776,6 +776,7 @@ void list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_bu
     line[pos++] = '\n';
     line[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    return n < 0 ? 1 : 0;
 }
 
 void cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
@@ -4462,9 +4463,9 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             if (n > 0) cwd[n] = '\0';
         }
         if (cwd[0] == '\0') { cwd[0] = '/'; cwd[1] = '\0'; }
-        list_path(ring, cons_fd, shm_id, shm_buf, cmd_eq(cwd, "/fs") ? "/fs/." : cwd);
+        g_last_status = list_path(ring, cons_fd, shm_id, shm_buf, cmd_eq(cwd, "/fs") ? "/fs/." : cwd);
     } else if (cmd_eq(cmd, "ls /")) {
-        list_path(ring, cons_fd, shm_id, shm_buf, "/");
+        g_last_status = list_path(ring, cons_fd, shm_id, shm_buf, "/");
     } else if (cmd_eq(cmd, "mounts")) {
         const int32_t mfd = usr::p9_open(ring, "/proc/mounts", abi::kOpenRead);
         if (mfd >= 0) {
@@ -4479,9 +4480,9 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             }
         }
     } else if (cmd_eq(cmd, "ls /fs") || cmd_eq(cmd, "ls /fs/")) {
-        list_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");
+        g_last_status = list_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");
     } else if (starts_with(cmd, "ls ") && cmd[3] != '\0') {
-        list_path(ring, cons_fd, shm_id, shm_buf, cmd + 3);
+        g_last_status = list_path(ring, cons_fd, shm_id, shm_buf, cmd + 3);
     } else if (starts_with(cmd, "cp ") && cmd[3] != '\0') {
         const char* p = cmd + 3;
         char src[64], dst[64];
