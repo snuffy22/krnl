@@ -5121,19 +5121,21 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] vfs_unlink OK (alpha=ENOENT)\n");
         }
     } else if (cmd_eq(cmd, "reaptest")) {
-        // Spawn & reap 12 sequential children (exceeding kMaxTasks=12) + verify kMap/kUnmap!
+        // Repeated temporary ELF-sized mappings exceed the mac99 heap if not reclaimed.
+        constexpr uint32_t kBufferBytes = 256u * 1024u;
         int reaped = 0;
         for (int i = 0; i < 12; ++i) {
             const int32_t cid = usr::spawn(ring, "hello", 2);
             if (cid < 0) break;
             if (wait_retry(ring, cid) == 0) ++reaped;
         }
-        void* p = usr::map_pages(ring, 4096);
-        const int32_t unmap_ok = p
-            ? usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0,
-                                                 reinterpret_cast<uintptr_t>(p), 4096, 0, 79))
-            : -1;
-        if (reaped == 12 && unmap_ok == 0) {
+        int unmapped = 0;
+        for (; unmapped < 12; ++unmapped) {
+            void* p = usr::map_pages(ring, kBufferBytes);
+            if (!p || usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0,
+                    reinterpret_cast<uintptr_t>(p), kBufferBytes, 0, 79)) != 0) break;
+        }
+        if (reaped == 12 && unmapped == 12) {
             sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] reap_stress OK (reaped=12, unmap=OK)\n");
         }
     } else if (cmd_eq(cmd, "polltest")) {

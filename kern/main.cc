@@ -5079,6 +5079,9 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     const size_t num_pages = static_cast<size_t>(num_pages64);
+    if (!use_vma && num_pages > kMaxTaskPages - t->owned_page_count) {
+        return abi::kErrNoMem;
+    }
     const size_t map_bytes = static_cast<size_t>(map_bytes64);
     const size_t reserve_bytes = static_cast<size_t>(reserve_bytes64);
     // Reserve top 16 pages for stack growth + 1 unmapped guard page below it.
@@ -5178,9 +5181,6 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     } else {
         for (size_t i = 0; i < num_pages; ++i) {
             if (is_lazy) {
-                if (t->owned_page_count >= kMaxTaskPages) {
-                    return abi::kErrNoMem;
-                }
                 t->owned_pages[t->owned_page_count] = 0;
                 t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
                 t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags | kPageFlagLazy);
@@ -5204,12 +5204,10 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
                 g_pmm.free_page(pa);
                 return abi::kErrInval;
             }
-            if (t->owned_page_count < kMaxTaskPages) {
-                t->owned_pages[t->owned_page_count] = pa;
-                t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
-                t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags | (is_shared ? kPageFlagShared : 0u));
-                ++t->owned_page_count;
-            }
+            t->owned_pages[t->owned_page_count] = pa;
+            t->owned_vas[t->owned_page_count] = base_va + i * page_sz;
+            t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(map_flags | (is_shared ? kPageFlagShared : 0u));
+            ++t->owned_page_count;
         }
     }
     if (sqe.aux[0] != 0) {
@@ -5292,6 +5290,15 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
             t->owned_vas[i] = 0;
             t->owned_flags[i] = 0;
             ++freed;
+        }
+    }
+    if (freed > 0 && g_hal->aspace_query_page == nullptr) {
+        // Reuse the slots and address range of a released temporary buffer.
+        while (t->owned_page_count > 0 && t->owned_vas[t->owned_page_count - 1] == 0) {
+            --t->owned_page_count;
+        }
+        if (end_va == t->heap_next && freed == aligned_len / page_sz) {
+            t->heap_next = start_va;
         }
     }
     if (freed > 0) {
