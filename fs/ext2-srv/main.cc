@@ -126,7 +126,6 @@ struct Ext2Fs {
     uint32_t bg_inode_table;
     uint16_t bg_free_blocks;
     uint16_t bg_free_inodes;
-    uint16_t bg_used_dirs;
 
     uint8_t sb_raw[1024];
     uint8_t gd_raw[4096];
@@ -150,7 +149,7 @@ struct Ext2Fs {
     uint16_t gd_used_dirs(uint32_t g)    const { return rd_le16(gd_raw + g * desc_size + 16); }
     void set_gd_free_blocks(uint32_t g, uint16_t v) { wr_le16(gd_raw + g * desc_size + 12, v); if (g == 0) bg_free_blocks = v; }
     void set_gd_free_inodes(uint32_t g, uint16_t v) { wr_le16(gd_raw + g * desc_size + 14, v); if (g == 0) bg_free_inodes = v; }
-    void set_gd_used_dirs(uint32_t g, uint16_t v)   { wr_le16(gd_raw + g * desc_size + 16, v); if (g == 0) bg_used_dirs = v; }
+    void set_gd_used_dirs(uint32_t g, uint16_t v)   { wr_le16(gd_raw + g * desc_size + 16, v); }
 
     bool blk_io_direct_slot(bool is_write, uint32_t blk, size_t slot) {
         const uint32_t start_sec = blk * sec_per_blk;
@@ -347,7 +346,7 @@ struct Ext2Fs {
         }
     }
 
-    uint32_t alloc_inode() {
+    uint32_t alloc_inode(bool is_dir = false) {
         static uint8_t bm[4096];
         for (uint32_t g = 0; g < num_groups; ++g) {
             if (gd_free_inodes(g) == 0) continue;
@@ -361,6 +360,7 @@ struct Ext2Fs {
                     if (free_inodes_count > 0) --free_inodes_count;
                     const uint16_t gf = gd_free_inodes(g);
                     if (gf > 0) set_gd_free_inodes(g, static_cast<uint16_t>(gf - 1u));
+                    if (is_dir) set_gd_used_dirs(g, static_cast<uint16_t>(gd_used_dirs(g) + 1u));
                     sb_gd_dirty = true;
                     return g * inodes_per_group + i + 1u;
                 }
@@ -369,7 +369,7 @@ struct Ext2Fs {
         return 0;
     }
 
-    void free_inode(uint32_t ino) {
+    void free_inode(uint32_t ino, bool is_dir = false) {
         if (ino <= 10 || ino > inodes_count || inodes_per_group == 0) return;
         const uint32_t g = (ino - 1u) / inodes_per_group;
         const uint32_t i = (ino - 1u) % inodes_per_group;
@@ -382,6 +382,7 @@ struct Ext2Fs {
             write_block(imb, bm);
             ++free_inodes_count;
             set_gd_free_inodes(g, static_cast<uint16_t>(gd_free_inodes(g) + 1u));
+            if (is_dir && gd_used_dirs(g) > 0) set_gd_used_dirs(g, static_cast<uint16_t>(gd_used_dirs(g) - 1u));
             sb_gd_dirty = true;
         }
     }
@@ -874,6 +875,15 @@ struct Ext2Fs {
         return true;
     }
 
+    void adjust_parent_links(uint32_t parent_ino, int delta) {
+        uint8_t raw[128];
+        if (!read_inode(parent_ino, raw)) return;
+        const uint16_t links = rd_le16(raw + 26);
+        if (delta < 0 && links <= 1) return;
+        wr_le16(raw + 26, static_cast<uint16_t>(links + delta));
+        write_inode(parent_ino, raw);
+    }
+
     void dir_set_dotdot(uint32_t dir_ino, uint32_t new_parent) {
         uint8_t ino_raw[128];
         if (!read_inode(dir_ino, ino_raw)) return;
@@ -1203,7 +1213,6 @@ struct Ext2Fs {
         bg_inode_table  = gd_inode_table(0);
         bg_free_blocks  = gd_free_blocks(0);
         bg_free_inodes  = gd_free_inodes(0);
-        bg_used_dirs    = gd_used_dirs(0);
         return true;
     }
 };
@@ -1779,11 +1788,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (fs.dir_lookup(parent_ino, leaf, leaf_len) != 0) {
                 reply_status = abi::kErrExists;
             } else {
-                const uint32_t nino = fs.alloc_inode();
+                const uint32_t nino = fs.alloc_inode(true);
                 const uint32_t blk = (nino != 0) ? fs.alloc_block() : 0;
                 if (nino == 0 || blk == 0) {
                     if (blk != 0) fs.free_block(blk);
-                    if (nino != 0) fs.free_inode(nino);
+                    if (nino != 0) fs.free_inode(nino, true);
                     reply_status = abi::kErrNoMem;
                 } else {
                     static uint8_t dbuf[4096];
@@ -1811,15 +1820,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         wr_le32(raw + 40, blk);
                     }
-                    fs.write_inode(nino, raw);
-
-                    fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 2u);
-                    uint8_t prow[128];
-                    if (fs.read_inode(parent_ino, prow)) {
-                        wr_le16(prow + 26, static_cast<uint16_t>(rd_le16(prow + 26) + 1u));
-                        fs.write_inode(parent_ino, prow);
+                    if (!fs.write_inode(nino, raw) || !fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, 2u)) {
+                        fs.free_block(blk);
+                        fs.free_inode(nino, true);
+                        reply_status = abi::kErrNoMem;
+                    } else {
+                        fs.adjust_parent_links(parent_ino, 1);
                     }
-                    ++fs.bg_used_dirs;
                     fs.flush_super_and_gd();
                 }
             }
@@ -1860,15 +1867,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         for (size_t z = 0; z < 128; ++z) raw[z] = 0;
                         fs.write_inode(rem_ino, raw);
-                        fs.free_inode(rem_ino);
+                        fs.free_inode(rem_ino, is_dir);
                         if (is_dir) {
-                            uint8_t prow[128];
-                            if (fs.read_inode(parent_ino, prow)) {
-                                const uint16_t pl = rd_le16(prow + 26);
-                                if (pl > 1) wr_le16(prow + 26, static_cast<uint16_t>(pl - 1u));
-                                fs.write_inode(parent_ino, prow);
-                            }
-                            if (fs.bg_used_dirs > 0) --fs.bg_used_dirs;
+                            fs.adjust_parent_links(parent_ino, -1);
                             fs.flush_super_and_gd();
                         }
                     }
@@ -1901,67 +1902,52 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.client_uid != 0 && msg.client_uid != rd_le16(raw + 2)) {
                     reply_status = abi::kErrPerm;
                 } else {
-                    const uint16_t mode = rd_le16(raw + 0);
-                    const uint8_t ftype = ((mode & 0xF000u) == 0x4000u) ? 2u : 1u;
+                    const uint16_t type = rd_le16(raw) & 0xF000u;
+                    const uint8_t ftype = type == 0x4000u ? 2u : type == 0xA000u ? 7u : 1u;
                     const uint32_t old_dst = fs.dir_lookup(dp, dleaf, dleaf_len);
-                    bool can_replace = true;
-                    if (old_dst != 0 && old_dst != ino) {
+                    if (old_dst == ino) goto send_reply;
+                    if (old_dst != 0) {
                         uint8_t oraw[128];
-                        if (fs.read_inode(old_dst, oraw) &&
-                            (rd_le16(oraw + 0) & 0xF000u) == 0x4000u && !fs.dir_is_empty(old_dst)) {
-                            can_replace = false;
-                            reply_status = abi::kErrInval;
+                        if (!fs.read_inode(old_dst, oraw)) {
+                            reply_status = abi::kErrNoEnt;
+                            goto send_reply;
                         }
-                    }
-                    if (can_replace && old_dst != 0 && old_dst != ino) {
+                        const uint16_t otype = rd_le16(oraw) & 0xF000u;
+                        const bool odir = otype == 0x4000u;
+                        if (odir != (ftype == 2u) || (odir && !fs.dir_is_empty(old_dst))) {
+                            reply_status = abi::kErrInval;
+                            goto send_reply;
+                        }
                         uint32_t rem_ino = 0;
-                        if (fs.dir_remove_entry(dp, dleaf, dleaf_len, &rem_ino)) {
-                            uint8_t oraw[128];
-                            if (fs.read_inode(rem_ino, oraw)) {
-                                const uint16_t omode = rd_le16(oraw + 0);
-                                const uint32_t osize = rd_le32(oraw + 4);
-                                const uint16_t onlink = rd_le16(oraw + 26);
-                                const bool odir = ((omode & 0xF000u) == 0x4000u);
-                                if (!odir && onlink > 1u) {
-                                    wr_le16(oraw + 26, static_cast<uint16_t>(onlink - 1u));
-                                    fs.write_inode(rem_ino, oraw);
-                                } else {
-                                    if (!((omode & 0xF000u) == 0xA000u && osize <= 60u)) {
-                                        fs.free_inode_blocks(oraw);
-                                    }
-                                    for (size_t z = 0; z < 128; ++z) oraw[z] = 0;
-                                    fs.write_inode(rem_ino, oraw);
-                                    fs.free_inode(rem_ino);
-                                    if (odir && fs.bg_used_dirs > 0) {
-                                        fs.set_gd_used_dirs(0, static_cast<uint16_t>(fs.bg_used_dirs - 1u));
-                                        fs.sb_gd_dirty = true;
-                                    }
-                                }
+                        if (!fs.dir_remove_entry(dp, dleaf, dleaf_len, &rem_ino)) {
+                            reply_status = abi::kErrNoEnt;
+                            goto send_reply;
+                        }
+                        const uint16_t onlink = rd_le16(oraw + 26);
+                        if (!odir && onlink > 1u) {
+                            wr_le16(oraw + 26, static_cast<uint16_t>(onlink - 1u));
+                            fs.write_inode(rem_ino, oraw);
+                        } else {
+                            if (!(otype == 0xA000u && rd_le32(oraw + 4) <= 60u)) {
+                                fs.free_inode_blocks(oraw);
                             }
+                            for (size_t z = 0; z < 128; ++z) oraw[z] = 0;
+                            fs.write_inode(rem_ino, oraw);
+                            fs.free_inode(rem_ino, odir);
+                            // Removing a directory drops its ".." link even for a same-parent rename.
+                            if (odir) fs.adjust_parent_links(dp, -1);
                         }
                     }
                     uint32_t moved_ino = 0;
-                    if (!can_replace) {
-                        // reply_status already set
-                    } else if (old_dst == ino) {
-                        reply_status = abi::kErrOk;
-                    } else if (!fs.dir_add_entry(dp, ino, dleaf, dleaf_len, ftype)) {
+                    if (!fs.dir_add_entry(dp, ino, dleaf, dleaf_len, ftype)) {
                         reply_status = abi::kErrNoMem;
                     } else if (!fs.dir_remove_entry(sp, sleaf, sleaf_len, &moved_ino)) {
                         reply_status = abi::kErrInval;
                     } else if (ftype == 2u && sp != dp) {
                         // Cross-directory move of a subdirectory: update ".." and parent link counts.
                         fs.dir_set_dotdot(ino, dp);
-                        uint8_t srow[128], drow[128];
-                        if (fs.read_inode(sp, srow)) {
-                            const uint16_t sl = rd_le16(srow + 26);
-                            if (sl > 1) wr_le16(srow + 26, static_cast<uint16_t>(sl - 1u));
-                            fs.write_inode(sp, srow);
-                        }
-                        if (fs.read_inode(dp, drow)) {
-                            wr_le16(drow + 26, static_cast<uint16_t>(rd_le16(drow + 26) + 1u));
-                            fs.write_inode(dp, drow);
-                        }
+                        fs.adjust_parent_links(sp, -1);
+                        fs.adjust_parent_links(dp, 1);
                     }
                 }
             }
