@@ -42,6 +42,13 @@ bool name_matches(const char* tar_name, const char* target) {
     return *tar_name == '\0' && *target == '\0';
 }
 
+bool is_descendant(const char* path, const char* dir) {
+    while (*dir != '\0') {
+        if (*path++ != *dir++) return false;
+    }
+    return *path == '/';
+}
+
 void copy_line(char* dst, size_t dst_cap, size_t* out_len, const char* src, uint32_t fsize) {
     size_t n = fsize < (dst_cap - 1) ? fsize : (dst_cap - 1);
     for (size_t i = 0; i < n; ++i) {
@@ -445,6 +452,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         return dino >= 0 && inodes[dino].kind == 2;
     };
 
+    auto has_children = [&](const char* dir) {
+        for (const auto& in : inodes) {
+            if (in.used && is_descendant(in.name, dir)) return true;
+        }
+        return false;
+    };
+
+    auto can_rename = [&](int32_t ino, const char* dst, int32_t old_dst) {
+        const bool dir = inodes[ino].kind == 2;
+        const size_t dlen = usr::cstr_len(dst);
+        if (dlen >= sizeof(inodes[ino].name) || !parent_dir_ok(dst)) return false;
+        if (old_dst >= 0 && (inodes[old_dst].kind == 2) != dir) return false;
+        if (!dir) return true;
+
+        // KPFS stores full paths. Validate every new name before replacing anything.
+        const char* src = inodes[ino].name;
+        if (is_descendant(dst, src) || has_children(dst)) return false;
+        const size_t slen = usr::cstr_len(src);
+        for (const auto& in : inodes) {
+            if (in.used && is_descendant(in.name, src) &&
+                dlen + usr::cstr_len(in.name + slen) >= sizeof(in.name)) return false;
+        }
+        return true;
+    };
+
     auto alloc_sector = [&]() -> uint16_t {
         for (uint32_t b = 0; b < kMaxDataSectors; ++b) {
             const uint32_t w = b >> 6;
@@ -664,11 +696,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const int32_t ino = find_inode(msg.data);
                     if (ino < 0) {
                         reply_code = abi::kErrNoEnt;
+                    } else if (inodes[ino].kind == 2 && has_children(inodes[ino].name)) {
+                        reply_code = abi::kErrInval;
                     } else {
                         truncate_inode(inodes[ino]);
                         inodes[ino].used = 0;
                         inodes[ino].kind = 0;
                         inodes[ino].name[0] = '\0';
+                        locks[ino] = InodeLock{};
                         flush_inode(static_cast<size_t>(ino));
                         flush_super();
                         reply_code = abi::kErrOk;
@@ -677,26 +712,38 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const char* src = msg.data;
                     const char* dst = msg.data + msg.len + 1;
                     const int32_t ino = find_inode(src);
+                    const int32_t old_dst = find_inode(dst);
                     if (ino < 0) {
                         reply_code = abi::kErrNoEnt;
-                    } else if (!parent_dir_ok(dst)) {
+                    } else if (old_dst != ino && !can_rename(ino, dst, old_dst)) {
                         reply_code = abi::kErrInval;
                     } else {
-                        const int32_t old_dst = find_inode(dst);
                         if (old_dst >= 0 && old_dst != ino) {
                             truncate_inode(inodes[old_dst]);
                             inodes[old_dst].used = 0;
                             inodes[old_dst].kind = 0;
                             inodes[old_dst].name[0] = '\0';
+                            locks[old_dst] = InodeLock{};
                         }
-                        size_t ni = 0;
-                        while (ni + 1 < sizeof(inodes[ino].name) && dst[ni] != '\0') {
-                            inodes[ino].name[ni] = dst[ni];
-                            ++ni;
+                        // Rewrite the subtree in place and flush each affected sector once.
+                        bool dirty[kInodeSectors]{};
+                        if (old_dst >= 0) dirty[old_dst / kInodesPerSector] = true;
+                        const bool dir = inodes[ino].kind == 2;
+                        for (size_t i = 0; i < kMaxInodes; ++i) {
+                            auto& in = inodes[i];
+                            if (!in.used) continue;
+                            const bool child = i != static_cast<size_t>(ino);
+                            if (child && (!dir || !is_descendant(in.name, src))) continue;
+                            char name[sizeof(in.name)];
+                            size_t end = usr::append_str(name, 0, dst);
+                            if (child) end = usr::append_str(name, end, in.name + msg.len);
+                            name[end] = '\0';
+                            for (size_t k = 0; k <= end; ++k) in.name[k] = name[k];
+                            dirty[i / kInodesPerSector] = true;
                         }
-                        inodes[ino].name[ni] = '\0';
-                        if (old_dst >= 0 && old_dst != ino) flush_inode(static_cast<size_t>(old_dst));
-                        flush_inode(static_cast<size_t>(ino));
+                        for (size_t s = 0; s < kInodeSectors; ++s) {
+                            if (dirty[s]) flush_inode(s * kInodesPerSector);
+                        }
                         flush_super();
                         reply_code = abi::kErrOk;
                     }
@@ -1007,27 +1054,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOENT");
                         } else if (inodes[ino].kind != 2) {
                             ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOTDIR");
+                        } else if (has_children(inodes[ino].name)) {
+                            ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOTEMPTY");
                         } else {
-                            size_t dlen = 0;
-                            while (inodes[ino].name[dlen] != '\0') ++dlen;
-                            bool empty = true;
-                            for (size_t i = 0; i < kMaxInodes; ++i) {
-                                if (!inodes[i].used || static_cast<int32_t>(i) == ino) continue;
-                                bool match = true;
-                                for (size_t k = 0; k < dlen; ++k) {
-                                    if (inodes[i].name[k] != inodes[ino].name[k]) { match = false; break; }
-                                }
-                                if (match && inodes[i].name[dlen] == '/') { empty = false; break; }
-                            }
-                            if (!empty) {
-                                ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOTEMPTY");
-                            } else {
-                                inodes[ino].used = 0;
-                                locks[ino] = InodeLock{0, 0, 0};
-                                flush_inode(static_cast<size_t>(ino));
-                                flush_super();
-                                ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
-                            }
+                            inodes[ino].used = 0;
+                            locks[ino] = InodeLock{};
+                            flush_inode(static_cast<size_t>(ino));
+                            flush_super();
+                            ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
                         }
                     } else if (wlen > 6 && cmd[0] == 'f' && cmd[1] == 'l' && cmd[2] == 'o' &&
                                cmd[3] == 'c' && cmd[4] == 'k' && cmd[5] == ' ') {
