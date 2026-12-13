@@ -4096,6 +4096,21 @@ struct DynamicElfStage {
     ~DynamicElfStage() { release(); }
 };
 
+// load_elf leaves large .bss ranges to the task's page-fault handler.
+void register_elf_bss(Task& task, const kern::ElfLoadResult& elf) {
+    if (elf.bss_end <= elf.bss_start) return;
+    task.vmas[0] = Vma{
+        .kind = VmaKind::kAnon,
+        .flags = static_cast<uint8_t>(elf.bss_flags | kPageFlagLazy),
+        .has_guard = 0,
+        .svc_fd = 0xFFu,
+        .file_off = 0,
+        .mod_idx = 0xFFFFFFFFu,
+        .start = elf.bss_start,
+        .end = elf.bss_end,
+    };
+}
+
 bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
                      bool is_server, hal::Word entry_arg = 0, const Task* parent = nullptr,
@@ -4193,16 +4208,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         t.owned_flags[t.owned_page_count] = elf.flags[i];
         ++t.owned_page_count;
     }
-    if (elf.bss_end > elf.bss_start) {
-        t.vmas[0].kind      = VmaKind::kAnon;
-        t.vmas[0].flags     = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite | kPageFlagLazy);
-        t.vmas[0].has_guard = 0;
-        t.vmas[0].svc_fd    = 0xFFu;
-        t.vmas[0].file_off  = 0;
-        t.vmas[0].mod_idx   = 0xFFFFFFFFu;
-        t.vmas[0].start     = elf.bss_start;
-        t.vmas[0].end       = elf.bss_end;
-    }
+    register_elf_bss(t, elf);
     const hal::VirtAddr min_mmap = (elf.max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
     if (min_mmap > t.mmap_next) t.mmap_next = min_mmap;
     // 1 MiB demand-paged user stack growth region below the initial 16 KiB stack (guard page below).
@@ -6012,16 +6018,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         t->owned_flags[t->owned_page_count] = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite);
         ++t->owned_page_count;
     }
-    if (elf.bss_end > elf.bss_start) {
-        t->vmas[0].kind      = VmaKind::kAnon;
-        t->vmas[0].flags     = static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite | kPageFlagLazy);
-        t->vmas[0].has_guard = 0;
-        t->vmas[0].svc_fd    = 0xFFu;
-        t->vmas[0].file_off  = 0;
-        t->vmas[0].mod_idx   = 0xFFFFFFFFu;
-        t->vmas[0].start     = elf.bss_start;
-        t->vmas[0].end       = elf.bss_end;
-    }
+    register_elf_bss(*t, elf);
     t->heap_next = g_boot->user_vbase + 0x140000;
     t->mmap_next = default_mmap_base();
     const hal::VirtAddr min_mmap = (elf.max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
@@ -7733,6 +7730,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.heap_next = boot.user_vbase + 0x140000;
     t.mmap_next = default_mmap_base();
     for (size_t i = 0; i < kMaxVmasPerTask; ++i) t.vmas[i].kind = VmaKind::kFree;
+    register_elf_bss(t, loaded);
     t.is_server = is_server;
     if (!is_server) g_seen_client_task = true;
     t.state = TaskState::kRunnable;

@@ -23,6 +23,7 @@ struct ElfLoadResult {
     hal::VirtAddr max_vaddr;
     hal::VirtAddr bss_start;
     hal::VirtAddr bss_end;
+    uint8_t bss_flags;
     hal::PhysAddr pages[kMaxElfPages];
     hal::VirtAddr vas[kMaxElfPages];
     uint8_t flags[kMaxElfPages];

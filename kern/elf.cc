@@ -222,6 +222,7 @@ bool load_segment(const hal::HalOps& ops,
         if (seg_end > data_end && seg_end - data_end > 256ULL * 1024) {
             res.bss_start = static_cast<hal::VirtAddr>(data_end);
             res.bss_end   = static_cast<hal::VirtAddr>(seg_end);
+            res.bss_flags = static_cast<uint8_t>(map_flags);
             if (res.bss_end > res.max_vaddr) res.max_vaddr = res.bss_end;
             load_end = data_end;
             if (load_end <= seg_start) return true;
