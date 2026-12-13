@@ -139,7 +139,7 @@ ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
     if (fd >= 0 && fd < kMaxTrackedFds && g_fd_paths[fd][0] != '\0' && ensure_libc_shm()) {
         const size_t n = (count > 2048u) ? 2048u : count;
         abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(n), 0, 2);
-        sq.flags = abi::kSqeFlagShm;
+        sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         sq.aux[0] = g_shm_id;
         sq.offset = 0;
         sq.aux[1] = offset;
