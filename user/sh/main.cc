@@ -1978,7 +1978,7 @@ static const char* g_ctl_path = "/dev/consctl";
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
-        usr::ring_call(ring, rd);
+        (void)ring_call_retry(ring, rd);
         usr::close(ring, dfd);
         dhcp_ok = (shm_buf[2560] == 'd' && shm_buf[2561] == 'h' && shm_buf[2562] == 'c' && shm_buf[2563] == 'p');
     }
@@ -1990,9 +1990,10 @@ static const char* g_ctl_path = "/dev/consctl";
         rd.flags = abi::kSqeFlagShm;
         rd.aux[0] = shm_id;
         rd.offset = 2560;
-        usr::ring_call(ring, rd);
+        const int32_t result = ring_call_retry(ring, rd);
+        const size_t n = result > 0 ? static_cast<size_t>(result) : 0;
         size_t i = 0;
-        while (i + 1 < cap && shm_buf[2560 + i] != '\0') { out[i] = shm_buf[2560 + i]; ++i; }
+        while (i < n && i + 1 < cap && shm_buf[2560 + i] != '\0') { out[i] = shm_buf[2560 + i]; ++i; }
         out[i] = '\0';
     };
     auto net_wr = [&](int32_t fd, const char* s) {
@@ -5515,9 +5516,10 @@ static const char* g_ctl_path = "/dev/consctl";
             rd.flags = abi::kSqeFlagShm;
             rd.aux[0] = shm_id;
             rd.offset = 2560;
-            usr::ring_call(ring, rd);
+            const int32_t result = ring_call_retry(ring, rd);
+            const size_t n = result > 0 ? static_cast<size_t>(result) : 0;
             size_t i = 0;
-            while (i + 1 < max_len && buf[i] != '\0') { out[i] = buf[i]; ++i; }
+            while (i < n && i + 1 < max_len && buf[i] != '\0') { out[i] = buf[i]; ++i; }
             out[i] = '\0';
         };
         auto wr_str = [&](int32_t fd, const char* s) {
