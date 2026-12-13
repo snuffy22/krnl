@@ -2852,11 +2852,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kProcPs) {
         kern::String out;
         for (size_t i = 0; i < g_task_count; ++i) {
+            if (g_tasks[i].state == TaskState::kUnused) continue;
             const char st = (g_tasks[i].state == TaskState::kRunnable) ? 'R'
                           : (g_tasks[i].state == TaskState::kBlocked)  ? 'B'
                           : (g_tasks[i].state == TaskState::kStopped)  ? 'T'
                           : (g_tasks[i].state == TaskState::kExited)   ? 'Z' : '?';
-            if (i > 0) out += ' ';
+            if (!out.empty()) out += ' ';
             out.fmt("#%u %s %c", g_tasks[i].id, g_tasks[i].name, st);
         }
         return emit_read_result(sqe, out.c_str(), out.size());

@@ -4319,8 +4319,11 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const int32_t pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                                reinterpret_cast<uintptr_t>(mod_name),
                                                                static_cast<uint32_t>(usr::cstr_len(mod_name)), 2, 82));
-        g_last_bg_pid = pid;
-        job_add(pid, base);
+        g_last_status = pid >= 0 ? 0 : 1;
+        if (pid >= 0) {
+            g_last_bg_pid = pid;
+            job_add(pid, base);
+        }
         pos = 0;
         pos = usr::append_str(line, pos, pid >= 0 ? "[sh] bg pid=" : "[sh] bg FAIL pid=");
         pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid >= 0 ? pid : 0));
@@ -4423,14 +4426,17 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         }
     } else if (cmd_eq(cmd, "wait") || (starts_with(cmd, "wait ") && cmd[5] != '\0')) {
         const int32_t pid = starts_with(cmd, "wait ") ? static_cast<int32_t>(parse_u32(cmd + 5)) : g_last_bg_pid;
-        const int32_t code = (pid >= 0) ? wait_retry(ring, pid) : -1;
-        job_remove(pid);
-        if (pid == g_last_bg_pid) g_last_bg_pid = -1;
+        const int32_t code = (pid > 0) ? wait_retry(ring, pid) : -1;
+        g_last_status = code >= 0 ? code : 99;
+        if (code >= 0) {
+            job_remove(pid);
+            if (pid == g_last_bg_pid) g_last_bg_pid = -1;
+        }
         pos = 0;
         pos = usr::append_str(line, pos, "[sh] wait pid=");
         pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid >= 0 ? pid : 0));
         pos = usr::append_str(line, pos, " exit=");
-        pos = usr::append_uint(line, pos, static_cast<uint64_t>(code >= 0 ? code : 99));
+        pos = usr::append_uint(line, pos, static_cast<uint64_t>(g_last_status));
         pos = usr::append_str(line, pos, "\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
@@ -5999,29 +6005,44 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                 size_t il = 0;
                 while (*rp != '\0' && *rp != ' ' && *rp != '\t' && il + 1 < sizeof(ipbuf)) ipbuf[il++] = *rp++;
                 ipbuf[il] = '\0';
-                if (il > 0) in_path = ipbuf;
+                if (il == 0 || (*rp != '\0' && !sh_space(*rp))) {
+                    g_last_status = 2;
+                    return;
+                }
+                in_path = ipbuf;
             }
             char val[96]{};
             size_t val_len = 0;
             if (in_path) {
                 const int32_t ifd = open_retry(ring, in_path, abi::kOpenRead);
-                if (ifd >= 0) {
-                    shm_buf[2560] = '\0';
-                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ifd), 0, sizeof(val) - 1, 0, 265);
-                    rd.flags = abi::kSqeFlagShm; rd.aux[0] = shm_id; rd.offset = 2560;
-                    (void)ring_call_retry(ring, rd);
-                    usr::close(ring, ifd);
-                    for (size_t k = 0; shm_buf[2560 + k] != '\0' && shm_buf[2560 + k] != '\n' &&
-                                       shm_buf[2560 + k] != '\r' && val_len + 1 < sizeof(val); ++k) {
-                        val[val_len++] = shm_buf[2560 + k];
-                    }
+                if (ifd < 0) {
+                    g_last_status = 1;
+                    return;
+                }
+                abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ifd), 0, sizeof(val) - 1, 0, 265);
+                rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+                rd.aux[0] = shm_id;
+                rd.offset = 2560;
+                const int32_t n = ring_call_retry(ring, rd);
+                usr::close(ring, ifd);
+                if (n <= 0 || static_cast<uint32_t>(n) > rd.len) {
+                    g_last_status = 1;
+                    return;
+                }
+                while (val_len < static_cast<size_t>(n)) {
+                    const char c = shm_buf[rd.offset + val_len];
+                    if (c == '\0' || c == '\n' || c == '\r') break;
+                    val[val_len++] = c;
                 }
             } else {
                 while (val_len + 1 < sizeof(val)) {
                     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 1, 0, 266);
                     rd.flags = abi::kSqeFlagShm; rd.aux[0] = shm_id; rd.offset = 2560;
                     int32_t rr = ring_call_retry(ring, rd);
-                    if (rr <= 0) break;
+                    if (rr <= 0) {
+                        g_last_status = 1;
+                        return;
+                    }
                     char c = shm_buf[2560];
                     if (c == '\n' || c == '\r') break;
                     val[val_len++] = c;
