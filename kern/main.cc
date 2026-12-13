@@ -1950,7 +1950,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             any = true;
         }
         if (!any) return abi::kErrInval;
-        const uint64_t elapsed = g_timer_ticks / 100ULL;
+        const uint64_t elapsed = abi::divmod_u64_u32(g_timer_ticks, 100u, nullptr);
         g_rtc_base_secs = (val > elapsed) ? (val - elapsed) : 0ULL;
         return static_cast<int32_t>(sqe.len);
     }
