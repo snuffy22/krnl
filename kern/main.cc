@@ -1888,14 +1888,10 @@ void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t l
     }
 }
 
-int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len, bool nul_terminate_shm = true) {
-    const size_t file_off = ((sqe.flags & abi::kSqeFlagShm) != 0) ? static_cast<size_t>(sqe.aux[1]) : 0u;
-    if (file_off >= data_len) {
-        return 0;
-    }
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(data) + file_off;
-    const size_t rem = data_len - file_off;
-    const size_t copy_len = (rem < sqe.len) ? rem : sqe.len;
+// Copy a chunk already positioned by the device, or generated for this read.
+int32_t emit_read_chunk(const abi::Sqe& sqe, const void* ptr, size_t len, bool nul_terminate_shm) {
+    if (len == 0) return 0;
+    const size_t copy_len = (len < sqe.len) ? len : sqe.len;
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
         if (!validate_shm_range(shm_id, sqe.offset, sqe.len)) {
@@ -1914,6 +1910,13 @@ int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len,
         return abi::kErrPerm;
     }
     return static_cast<int32_t>(copy_len);
+}
+
+// For a complete virtual file, apply the shared-memory file offset once.
+int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len, bool nul_terminate_shm = true) {
+    const size_t off = (sqe.flags & abi::kSqeFlagShm) ? static_cast<size_t>(sqe.aux[1]) : 0u;
+    if (off >= data_len) return 0;
+    return emit_read_chunk(sqe, static_cast<const uint8_t*>(data) + off, data_len - off, nul_terminate_shm);
 }
 
 int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -2339,7 +2342,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const hal::BootModule* mod = &g_boot->modules[fd.server_fid];
         const size_t off = static_cast<size_t>(sqe.aux[1]);
         if (off >= mod->size) return 0;
-        return emit_read_result(sqe, mod->data + off, mod->size - off, false);
+        return emit_read_chunk(sqe, mod->data + off, mod->size - off, false);
     }
     if (fd.kind == FdKind::kDevBus) {
         kern::String out;
@@ -2388,7 +2391,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         for (size_t i = 0; i < copy_len; ++i) {
             tmp[i] = g_klog[(g_klog_head + off + i) % kKlogCap];
         }
-        return emit_read_result(sqe, tmp, copy_len);
+        return emit_read_chunk(sqe, tmp, copy_len, true);
     }
     if (fd.kind == FdKind::kDevNull) {
         if ((sqe.flags & abi::kSqeFlagShm) != 0 && sqe.len > 0) {
@@ -2707,7 +2710,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         uint32_t rk[16];
         chacha_block(rk);
         for (int i = 0; i < 8; ++i) key[i] = rk[i];
-        return emit_read_result(sqe, rbuf, n, false);
+        return emit_read_chunk(sqe, rbuf, n, false);
     }
     if (fd.kind == FdKind::kDevRtc) {
         const uint64_t epoch = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL;
@@ -2777,7 +2780,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args env cwd meminfo top uptime cpuinfo cmdline";
+            out += "ps mounts args env cwd meminfo top uptime cpuinfo cmdline rtc";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -2789,7 +2792,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             if (!out.empty()) out += ' ';
-            out += "ticks time bus klog rtc pci acpi null zero";
+            out += "ticks time bus klog rtc pci acpi null zero urandom power";
             if (abi::atomic_load_acq(&g_core1_online) != 0) out += " remote";
         } else if (fd.server_fid == 3) { // /net
             list_svc_prefix("/net", 4);
