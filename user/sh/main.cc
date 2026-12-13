@@ -4097,38 +4097,57 @@ int32_t sh_open_output(abi::IoRing& ring, const ShRedirection& redir, uint32_t& 
     return sh_open_retry(ring, redir.out, flags);
 }
 
-void sh_output_error(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf,
-                     const char* path, int32_t error) {
+void sh_redirect_error(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf,
+                       const char* path, int32_t error, bool input = false) {
     char line[128];
     size_t pos = usr::append_str(line, 0, "[sh] ");
     pos = usr::append_str(line, pos, path);
     const char* reason = error == abi::kErrNoEnt ? ": no such file or directory\n" :
-                         error == abi::kErrPerm ? ": permission denied\n" : ": cannot write output\n";
+                         error == abi::kErrPerm ? ": permission denied\n" :
+                         input ? ": cannot read input\n" : ": cannot write output\n";
     pos = usr::append_str(line, pos, reason);
     line[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, line);
 }
 
-int32_t sh_echo_output(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* raw) {
+int32_t sh_echo(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* raw) {
     char command[192];
     ShRedirection redirect;
-    if (!sh_copy(command, sizeof(command), raw) || !redirect.parse(command) || !redirect.out[0]) return 2;
+    if (!sh_copy(command, sizeof(command), raw) || !redirect.parse(command)) return 2;
     const char* src = command;
     char* dst = command;
     if (!sh_word(src, dst, false)) return 2;
     *dst = '\0';
     const char* text = command[4] ? command + 5 : "";
+    // echo consumes no input, but opening it must succeed before we truncate output.
+    if (redirect.in[0]) {
+        const int32_t input = sh_open_retry(ring, redirect.in, abi::kOpenRead);
+        if (input < 0) {
+            sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.in, input, true);
+            return 1;
+        }
+        usr::close(ring, input);
+    }
+    if (!redirect.out[0]) {
+        char line[sizeof(command) + 7];
+        size_t pos = usr::append_str(line, 0, "[sh] ");
+        pos = usr::append_str(line, pos, text);
+        line[pos++] = '\n';
+        line[pos] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        return 0;
+    }
     uint32_t offset = 0;
     const int32_t fd = sh_open_output(ring, redirect, offset);
     if (fd < 0) {
-        sh_output_error(ring, cons_fd, shm_id, shm_buf, redirect.out, fd);
+        sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.out, fd);
         return 1;
     }
     // Keep a single write for message-oriented services such as /tmp/note.
     const int32_t n = write_text(ring, shm_id, shm_buf, fd, text, offset, true);
     usr::close(ring, fd);
     if (n == static_cast<int32_t>(usr::cstr_len(text))) return 0;
-    sh_output_error(ring, cons_fd, shm_id, shm_buf, redirect.out, n);
+    sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.out, n);
     return 1;
 }
 
@@ -4250,7 +4269,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     if (redirect.out[0] != '\0') {
         outfile = sh_open_output(ring, redirect, output_offset);
         if (outfile < 0) {
-            sh_output_error(ring, cons_fd, shm_id, shm_buf, redirect.out, outfile);
+            sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.out, outfile);
             if (infile >= 0) usr::close(ring, infile);
             if (feeder >= 0) usr::wait(ring, feeder);
             return 1;
@@ -4281,7 +4300,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     }
     if (status == 0 && infile >= 0) {
         if (!sh_copy_output(ring, infile, outfile >= 0 ? outfile : cons_fd, output_offset, outfile < 0)) {
-            if (outfile >= 0) sh_output_error(ring, cons_fd, shm_id, shm_buf, redirect.out, 0);
+            if (outfile >= 0) sh_redirect_error(ring, cons_fd, shm_id, shm_buf, redirect.out, 0);
             status = 1;
         }
         if (outfile < 0) sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
@@ -5879,17 +5898,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (starts_with(cmd, "echo ") && cmd[5] != '\0') {
-        if (sh_find_operator(raw, ">")) {
-            g_last_status = sh_echo_output(ring, cons_fd, shm_id, shm_buf, raw);
-        } else {
-            const char* body = cmd + 5;
-            pos = 0;
-            pos = usr::append_str(line, pos, "[sh] ");
-            pos = usr::append_str(line, pos, body);
-            pos = usr::append_str(line, pos, "\n");
-            line[pos] = '\0';
-            sh_print(ring, cons_fd, shm_id, shm_buf, line);
-        }
+        g_last_status = sh_echo(ring, cons_fd, shm_id, shm_buf, raw);
     } else if (cmd[0] != '\0') {
         const char* ext_cmd = cmd;
         char prog[64]{};

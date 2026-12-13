@@ -92,6 +92,11 @@ def test_guest(command):
             check("echo $?", rb"\[sh\] 0\n", codes=())
             check('echo " > more" >> "$TMPDIR/afile"', codes=())
             check("cat /ext2/tmp/afile", rb"\[sh\] blah blah > more\n", codes=())
+            check("echo new < /ext2/missing > /ext2/tmp/afile",
+                  b"/ext2/missing: no such file or directory", codes=())
+            check("echo $?", rb"\[sh\] 1\n", codes=())
+            check("cat /ext2/tmp/afile", rb"\[sh\] blah blah > more\n", codes=())
+            check("echo ok < /ext2/etc/hostname", rb"\[sh\] ok\n", codes=())
             check("awk 'BEGIN {print 42}'", rb"\n42\n")
             check("echo hello | base64", b"aGVsbG8=")
             check("basename /ext2/etc/hello.txt .txt", rb"\nhello\n")
