@@ -21,6 +21,8 @@ for arch in "${TARGETS[@]}"; do
 
     # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
+    # The fault and the watchdog must refer to the server started by restarttest.
+    tmpfs_pid=$(sed -nE 's/.*\[sh\] server_restart OK .*respawned=#([0-9]+), read=OK\).*/\1/p' <<<"$sh_out")
     for pattern in \
         "\[kern\] krnl booting on" \
         "\[kern\] spawned task #0 \(init\)" \
@@ -28,11 +30,12 @@ for arch in "${TARGETS[@]}"; do
         "\[kern\] spawned task #4 \(net-srv\)" \
         "\[kern\] spawned task #5 \(tmpfs-srv\)" \
         "\[kern\] spawned task #7 \(sh\)" \
-        "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated\)" \
+        "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
         '\[sh\] boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/' \
         '\[sh\] \$ mounts' \
-        '/dev/cons.*/proc/mounts' \
+        'cons-srv /dev/cons devfs rw 0 0' \
+        'proc /proc procfs ro 0 0' \
         '\[sh\] \$ cat /dev/bus' \
         '\[sh\] cons\(kind=' \
         '\[sh\] \$ cat /etc/motd' \
@@ -103,7 +106,7 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
         '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01] spawn=OK\)' \
         '\[sh\] hid_input OK \(drv=ps2-i8042 kbd=A mouse=5,2,L\)' \
-        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] px=0x112233 term=OK\)' \
+        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] hw_cursor=[01] px=0x112233 term=OK\)' \
         '\[sh\] ipc_bench OK \(fs500=[0-9]+us svc250=[0-9]+us batch512=[0-9]+us\)' \
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
@@ -116,8 +119,8 @@ for arch in "${TARGETS[@]}"; do
         '\[sh\] wait pid=[0-9]+ exit=0' \
         '\[kern\] killed task #5 \(tmpfs-srv\)' \
         '\[sh\] server_restart OK \(killed=#5, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
-        '\[kern\] user fault isolated! killing task #[0-9]+ \(tmpfs-srv\)' \
-        '\[sh\] watchdog OK \(crashed=#[0-9]+ exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)' \
+        "\[kern\] user fault isolated! killing task #$tmpfs_pid \(tmpfs-srv\)" \
+        "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
         '\[sh\] pid=7 name=sh state=R core=0 pages=[0-9]+ caps=0x[0-9a-f]+' \
@@ -237,7 +240,7 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "wire_tcp=1 tx=14" && ! echo "${sh_out}" | grep -Eq "wire_tcp=1 tx=14"; then
+        if ! echo "${out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14\)" && ! echo "${sh_out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14\)"; then
             echo "FAIL (${arch}): missing real wire IPv4/TCP segment output"
             echo "--- Full output ---"
             echo "${out}"
@@ -256,7 +259,7 @@ for arch in "${TARGETS[@]}"; do
             "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1" \
             "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok" \
             "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[2-9]" \
-            "wire_tcp=1 tx=14" \
+            "state=ESTABLISHED wire_tcp=1 tx=14\)" \
             "virtio-blk\(.*virtio-net\("
         do
             if ! grep -Eq "${netpat}" <<<"${out}" && ! grep -Eq "${netpat}" <<<"${sh_out}"; then
@@ -298,7 +301,7 @@ make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 e1k_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
-    -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
+    -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
@@ -306,7 +309,7 @@ for pat in \
     '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
     '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
-    'wire_tcp=1 tx=14' \
+    'state=ESTABLISHED wire_tcp=1 tx=14\)' \
     '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:56 tx=OK\)' \
     '\[sh\] exit 0'
 do
@@ -329,7 +332,7 @@ fb_out="$(timeout 15 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M 
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] hid_input OK \(drv=virtio-input kbd=A mouse=5,2,L\)' \
-    '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 drv=bochs-vbe hw=1 px=0x112233 term=OK\)' \
+    '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 drv=bochs-vbe hw=1 hw_cursor=[01] px=0x112233 term=OK\)' \
     '\[sh\] gpu_drv OK \(drv=bochs-vbe-drv 320x200x32 pitch=1280\)' \
     '\[sh\] hid_drv OK \(drv=virtio-input-drv hw=1\)' \
     '\[sh\] exit 0'
@@ -404,7 +407,7 @@ for pat in \
     '\[sh\] ext2_rw OK' \
     '\[sh\] ether_drv OK \(drv=e1000-drv' \
     '\[sh\] blk_drv OK \(drv=ahci-drv' \
-    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 px=0x112233 term=OK\)' \
+    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 hw_cursor=[01] px=0x112233 term=OK\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${q35_out}"; then

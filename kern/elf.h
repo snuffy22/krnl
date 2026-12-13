@@ -11,6 +11,9 @@ namespace kern {
 
 #if __SIZEOF_POINTER__ == 8 || defined(__i386__)
 constexpr size_t kMaxElfPages = 320;
+#elif defined(__powerpc__)
+// mac99 loads the full gpu-srv image, including BSS, into its 256 task pages.
+constexpr size_t kMaxElfPages = 192;
 #else
 constexpr size_t kMaxElfPages = 112;
 #endif

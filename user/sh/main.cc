@@ -796,7 +796,7 @@ bool cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
         return false;
     }
-    if (cmd_eq(path, "/dev/pci")) {
+    if (cmd_eq(path, "/dev/pci") || cmd_eq(path, "/proc/mounts")) {
         static char pbuf[4096];
         const int32_t pn = usr::p9_read(ring, fd, pbuf, sizeof(pbuf) - 1);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 52));
@@ -847,6 +847,16 @@ int32_t write_text(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, int32_t fd
     wr.offset = 3072;
     wr.aux[1] = offset;
     return ring_call_retry(ring, wr);
+}
+
+// Keep the command buffer intact until the service has acted on the request.
+int32_t write_service_command(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
+                              const char* path, const char* command) {
+    const int32_t fd = open_retry(ring, path, abi::kOpenWrite);
+    if (fd < 0) return fd;
+    const int32_t status = write_text(ring, shm_id, shm_buf, fd, command, 0, true);
+    usr::close(ring, fd);
+    return status;
 }
 
 void write_path(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path, const char* text,
@@ -4395,6 +4405,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                                       uint32_t shm_id, char* shm_buf, const char* cmd, const char* quoted = nullptr) {
     const char* raw = quoted ? quoted : cmd;
     static char line[256];
+    static int32_t tmpfs_pid = -1;  // Local server spawned by restarttest or watchdogtest.
     size_t pos = 0;
 
     // Generic background job: "<cmd> &"
@@ -4545,18 +4556,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     } else if (cmd_eq(cmd, "ls /")) {
         g_last_status = list_path(ring, cons_fd, shm_id, shm_buf, "/");
     } else if (cmd_eq(cmd, "mounts")) {
-        const int32_t mfd = usr::p9_open(ring, "/proc/mounts", abi::kOpenRead);
-        if (mfd >= 0) {
-            char mbuf[384];
-            const int32_t n = usr::p9_read(ring, mfd, mbuf, sizeof(mbuf) - 1);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(mfd), 0, 0, 0, 70));
-            if (n > 0) {
-                mbuf[n] = '\0';
-                sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
-                sh_print(ring, cons_fd, shm_id, shm_buf, mbuf);
-                sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
-            }
-        }
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/mounts");
     } else if (cmd_eq(cmd, "ls /fs") || cmd_eq(cmd, "ls /fs/")) {
         g_last_status = list_path(ring, cons_fd, shm_id, shm_buf, "/fs/.");
     } else if (starts_with(cmd, "ls ") && cmd[3] != '\0') {
@@ -5172,19 +5172,21 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] vfs_unlink OK (alpha=ENOENT)\n");
         }
     } else if (cmd_eq(cmd, "reaptest")) {
-        // Spawn & reap 12 sequential children (exceeding kMaxTasks=12) + verify kMap/kUnmap!
+        // Repeated temporary ELF-sized mappings exceed the mac99 heap if not reclaimed.
+        constexpr uint32_t kBufferBytes = 256u * 1024u;
         int reaped = 0;
         for (int i = 0; i < 12; ++i) {
             const int32_t cid = usr::spawn(ring, "hello", 2);
             if (cid < 0) break;
             if (wait_retry(ring, cid) == 0) ++reaped;
         }
-        void* p = usr::map_pages(ring, 4096);
-        const int32_t unmap_ok = p
-            ? usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0,
-                                                 reinterpret_cast<uintptr_t>(p), 4096, 0, 79))
-            : -1;
-        if (reaped == 12 && unmap_ok == 0) {
+        int unmapped = 0;
+        for (; unmapped < 12; ++unmapped) {
+            void* p = usr::map_pages(ring, kBufferBytes);
+            if (!p || usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0,
+                    reinterpret_cast<uintptr_t>(p), kBufferBytes, 0, 79)) != 0) break;
+        }
+        if (reaped == 12 && unmapped == 12) {
             sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] reap_stress OK (reaped=12, unmap=OK)\n");
         }
     } else if (cmd_eq(cmd, "polltest")) {
@@ -5410,7 +5412,11 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     } else if (cmd_eq(cmd, "svc")) {
         cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/svc");
     } else if (cmd_eq(cmd, "svctest")) {
-        write_path(ring, shm_id, shm_buf, "/proc/svc", "restart tmpfs-srv");
+        if (write_service_command(ring, shm_id, shm_buf, "/proc/svc", "restart tmpfs-srv") < 0) {
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] svc_mgr FAIL\n");
+            return;
+        }
+        tmpfs_pid = -1;  // init now owns the replacement.
         int32_t rfd = abi::kErrNoEnt;
         uint64_t t0 = 0, tcur = 0;
         usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
@@ -5428,7 +5434,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                 char* sbuf = shm_buf + 2560;
                 sbuf[0] = '\0';
                 abi::Sqe srd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(sfd), 0, 190, 0, 94);
-                srd.flags = abi::kSqeFlagShm;
+                srd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
                 srd.aux[0] = shm_id;
                 srd.offset = 2560;
                 const int32_t sn = usr::ring_call(ring, srd);
@@ -5436,7 +5442,11 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
                 if (sn > 0) {
                     sbuf[sn < 190 ? sn : 190] = '\0';
                     for (int32_t i = 0; i < sn && sbuf[i] != '\0'; ++i) {
-                        if (starts_with(sbuf + i, "restarts=1")) { ok = true; break; }
+                        if (starts_with(sbuf + i, " restarts=1")) {
+                            const char next = sbuf[i + sizeof(" restarts=1") - 1];
+                            ok = next == '\0' || next == ' ';
+                            break;
+                        }
                     }
                 }
             }
@@ -5458,11 +5468,11 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         char* rbuf = shm_buf + 2560;
         rbuf[0] = '\0';
         abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 32, 0, 95);
-        crd.flags = abi::kSqeFlagShm;
+        crd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         crd.aux[0] = shm_id;
         crd.offset = 2560;
-        usr::ring_call(ring, crd);
-        const bool edit_ok = (rbuf[0] == 'a' && rbuf[1] == 'c' && rbuf[2] == '\n');
+        const int32_t cooked = usr::ring_call(ring, crd);
+        const bool edit_ok = cooked == 3 && rbuf[0] == 'a' && rbuf[1] == 'c' && rbuf[2] == '\n';
 
         // 2. Raw/cooked mode toggle via /dev/consctl.
         ctl_write("baud 115200");
@@ -5472,12 +5482,15 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         if (ctl_fd >= 0) {
             rbuf[0] = '\0';
             abi::Sqe q = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ctl_fd), 0, 48, 0, 96);
-            q.flags = abi::kSqeFlagShm;
+            q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
             q.aux[0] = shm_id;
             q.offset = 2560;
-            usr::ring_call(ring, q);
+            const int32_t n = usr::ring_call(ring, q);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ctl_fd), 0, 0, 0, 96));
-            raw_ok = starts_with(rbuf, "mode=raw") && str_contains(rbuf, "baud=115200");
+            if (n > 0 && n <= 48) {
+                rbuf[n] = '\0';
+                raw_ok = starts_with(rbuf, "mode=raw") && str_contains(rbuf, "baud=115200");
+            }
         }
         ctl_write("rawoff");
 
@@ -5632,6 +5645,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const int32_t new_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                                    reinterpret_cast<uintptr_t>(kTmpSrv),
                                                                    sizeof(kTmpSrv) - 1, abi::kSpawnServer, 91));
+        tmpfs_pid = new_pid;
         int32_t rfd = abi::kErrNoEnt;
         uint64_t t0 = 0, tcur = 0;
         usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
@@ -5644,18 +5658,19 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         bool read_ok = false;
         if (rfd >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 93));
-            write_path(ring, shm_id, shm_buf, "/tmp/note", "recovered-tmpfs-ok");
+            static constexpr char kExpected[] = "recovered-tmpfs-ok";
+            write_path(ring, shm_id, shm_buf, "/tmp/note", kExpected);
             const int32_t rfd2 = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
             if (rfd2 >= 0) {
                 char* buf = shm_buf + 2560;
                 buf[0] = '\0';
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd2), 0, 64, 0, 92);
-                rd.flags = abi::kSqeFlagShm;
+                rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
                 rd.aux[0] = shm_id;
                 rd.offset = 2560;
-                usr::ring_call(ring, rd);
+                const int32_t n = usr::ring_call(ring, rd);
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd2), 0, 0, 0, 93));
-                read_ok = starts_with(buf, "recovered-tmpfs-ok");
+                read_ok = n == static_cast<int32_t>(sizeof(kExpected) - 1) && starts_with(buf, kExpected);
             }
         }
         pos = 0;
@@ -5669,8 +5684,15 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "watchdogtest")) {
+        if (tmpfs_pid <= 0) {
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] watchdog FAIL (run restarttest first)\n");
+            return;
+        }
         // Trigger a real null-pointer page fault inside live tmpfs-srv, detect via kWait(0), and auto-respawn.
-        write_path(ring, shm_id, shm_buf, "/tmp/note", "__CRASH__");
+        if (write_service_command(ring, shm_id, shm_buf, "/tmp/note", "__CRASH__") != abi::kErrReset) {
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] watchdog FAIL (expected server reset)\n");
+            return;
+        }
         uint32_t crashed_pid = 0;
         uint32_t crashed_code = 0;
         for (uint32_t tries = 0; tries < 16; ++tries) {
@@ -5678,7 +5700,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             if (packed > 0) {
                 const uint32_t tid = static_cast<uint32_t>(packed) >> 16;
                 const uint32_t code = static_cast<uint32_t>(packed) & 0xFFFFu;
-                if (code >= 128) {
+                // kWait(0) can also reap a task that exited before this test.
+                if (tid == static_cast<uint32_t>(tmpfs_pid)) {
                     crashed_pid = tid;
                     crashed_code = code;
                     break;
@@ -5690,6 +5713,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const int32_t new_pid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
                                                                    reinterpret_cast<uintptr_t>(kTmpSrv),
                                                                    sizeof(kTmpSrv) - 1, abi::kSpawnServer, 100));
+        tmpfs_pid = new_pid;
         int32_t rfd = abi::kErrNoEnt;
         uint64_t t0 = 0, tcur = 0;
         usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
@@ -5702,18 +5726,19 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         bool io_ok = false;
         if (rfd >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 101));
-            write_path(ring, shm_id, shm_buf, "/tmp/note", "watchdog-recovered");
+            static constexpr char kExpected[] = "watchdog-recovered";
+            write_path(ring, shm_id, shm_buf, "/tmp/note", kExpected);
             const int32_t rfd2 = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
             if (rfd2 >= 0) {
                 char* buf = shm_buf + 2560;
                 buf[0] = '\0';
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd2), 0, 64, 0, 102);
-                rd.flags = abi::kSqeFlagShm;
+                rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
                 rd.aux[0] = shm_id;
                 rd.offset = 2560;
-                usr::ring_call(ring, rd);
+                const int32_t n = usr::ring_call(ring, rd);
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd2), 0, 0, 0, 103));
-                io_ok = starts_with(buf, "watchdog-recovered");
+                io_ok = n == static_cast<int32_t>(sizeof(kExpected) - 1) && starts_with(buf, kExpected);
             }
         }
         pos = 0;
@@ -5786,7 +5811,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         char wcid[16]{};
         shm_rd(w_clone, wcid, sizeof(wcid));
         int32_t w_ctl = open_retry(ring, "/net/tcp/0/ctl", abi::kOpenRead | abi::kOpenWrite);
+#if defined(KRNL_INTERACTIVE) || defined(KRNL_GUI)
         wr_str(w_ctl, "connect 10.0.2.2!80");
+#else
+        // QEMU's guestfwd sink accepts the test payload without a host listener.
+        wr_str(w_ctl, "connect 10.0.2.100!80");
+#endif
         int32_t w_data = open_retry(ring, "/net/tcp/0/data", abi::kOpenRead | abi::kOpenWrite);
         wr_str(w_data, "GET / HTTP/1.0");
         char wctl_st[64]{};
@@ -6645,13 +6675,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ctl_fd), 0, 0, 0, 84));
         shm_buf[2560] = '\0';
         abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cons_fd), 0, 64, 0, 85);
-        crd.flags = abi::kSqeFlagShm;
+        crd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         crd.aux[0] = static_cast<uint32_t>(shm_id);
         crd.offset = 2560;
-        usr::ring_call(ring, crd);
+        const int32_t received = usr::ring_call(ring, crd);
         char rx_cmd[64];
         size_t rn = 0;
-        while (rn + 1 < sizeof(rx_cmd) && shm_buf[2560 + rn] != '\0' && shm_buf[2560 + rn] != '\n') {
+        while (static_cast<int32_t>(rn) < received && rn + 1 < sizeof(rx_cmd) &&
+               shm_buf[2560 + rn] != '\0' && shm_buf[2560 + rn] != '\n') {
             rx_cmd[rn] = shm_buf[2560 + rn];
             ++rn;
         }

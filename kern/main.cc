@@ -3388,9 +3388,6 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const bool is_intel  = (d.vendor == abi::kPciVendIntel && d.bar2_addr != 0);
                     const hal::PhysAddr fb_pa = static_cast<hal::PhysAddr>(is_intel ? d.bar2_addr : map_bar) & ~0xFFFULL;
                     const bool use_hires = ((is_matrox || is_radeon || is_intel) && g_boot->fb_vsize >= 4096u);
-                    const hal::VirtAddr fb_va = use_hires
-                        ? (g_boot->user_vbase + g_boot->user_vsize)
-                        : (g_boot->user_vbase + 0x40000u);
                     size_t fb_pages = d.virtio.valid ? 4u : 80u;
                     if (use_hires) {
                         const uint32_t fb_bar_size = is_intel ? d.bar_sizes[2] : d.bar_sizes[0];
@@ -3399,6 +3396,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         fb_pages = vram_bytes / 4096u;
                         if (!is_intel) info.bar0_size = vram_bytes;
                     }
+                    // Even a small Bochs framebuffer can cover the driver's own ELF image.
+                    const hal::VirtAddr fb_va = g_boot->fb_vsize >= fb_pages * 4096u
+                        ? (g_boot->user_vbase + g_boot->user_vsize)
+                        : (g_boot->user_vbase + 0x40000u);
                     bool fb_newly_mapped = false;
                     const int32_t fb_rc = dev_map_mmio_range(t, fb_va, fb_pa, fb_pages, &fb_newly_mapped);
                     if (fb_rc != abi::kErrOk) {
@@ -5231,6 +5232,9 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
     }
     const size_t num_pages = static_cast<size_t>(num_pages64);
     const size_t reserve_pages = num_pages + (is_guard ? 1u : 0u);
+    if (!use_vma && num_pages > kMaxTaskPages - t->owned_page_count) {
+        return abi::kErrNoMem;
+    }
     const size_t map_bytes = static_cast<size_t>(map_bytes64);
     const size_t reserve_bytes = static_cast<size_t>(reserve_bytes64);
     // Reserve top 16 pages for stack growth + 1 unmapped guard page below it.
@@ -5449,6 +5453,15 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
             t->owned_vas[i] = 0;
             t->owned_flags[i] = 0;
             ++freed;
+        }
+    }
+    if (freed > 0 && g_hal->aspace_query_page == nullptr) {
+        // Reuse the slots and address range of a released temporary buffer.
+        while (t->owned_page_count > 0 && t->owned_vas[t->owned_page_count - 1] == 0) {
+            --t->owned_page_count;
+        }
+        if (end_va == t->heap_next && freed == aligned_len / page_sz) {
+            t->heap_next = start_va;
         }
     }
     if (freed > 0) {

@@ -478,7 +478,7 @@ bool init_pci_modern(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t bar_va,
 } // namespace
 
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq) {
-    if (mmio_va == 0) return nullptr;
+    if (mmio_va == 0 || g_vblk.ready) return nullptr;
     g_vblk = VirtioBlkDev{};
     const bool ok = (mmio_r32(mmio_va + kVirtioMagic) == 0x74726976u)
                         ? init_mmio(g_vblk, ring, mmio_va, blk_dma_va_base())
@@ -489,6 +489,9 @@ BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq
 }
 
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    // BootInfo and PCI enumeration can describe the same device.
+    // Preserve the queue and operations of the already published instance.
+    if (g_vblk.ready) return nullptr;
     g_vblk = VirtioBlkDev{};
     bool ok = false;
     if (pinfo.virtio.valid && pinfo.mmio_va != 0) {
