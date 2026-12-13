@@ -5841,10 +5841,10 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         shm_buf[2048 + 600] = 'B';
         shm_buf[2048 + 1199] = 'Z';
         abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(wfd), 0, 1200, 0, 72);
-        wr.flags = abi::kSqeFlagShm;
+        wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         wr.aux[0] = shm_id;
         wr.offset = 2048;
-        usr::ring_call(ring, wr);
+        const int32_t written = ring_call_retry(ring, wr);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(wfd), 0, 0, 0, 73));
 
         abi::StatInfo file_st{};
@@ -5853,28 +5853,34 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         int32_t rfd = open_retry(ring, "/fs/sub/big", abi::kOpenRead);
         for (size_t i = 0; i < 1200; ++i) shm_buf[2048 + i] = 0;
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0, 1200, 0, 74);
-        rd.flags = abi::kSqeFlagShm;
+        rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         rd.aux[0] = shm_id;
         rd.offset = 2048;
-        usr::ring_call(ring, rd);
+        const int32_t bytes_read = ring_call_retry(ring, rd);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 75));
 
-        const bool data_ok = (dir_st.kind == 2 && file_st.kind == 1 && file_st.size == 1200 &&
+        const bool data_ok = (written == static_cast<int32_t>(wr.len) && bytes_read == static_cast<int32_t>(rd.len) &&
+                              dir_st.kind == 2 && file_st.kind == 1 && file_st.size == 1200 &&
                               file_st.blocks == 3 && shm_buf[2048] == 'A' &&
                               shm_buf[2048 + 600] == 'B' && shm_buf[2048 + 1199] == 'Z');
 
         int32_t cfd = open_retry(ring, "/fs/cache", abi::kOpenRead);
-        shm_buf[2560] = '\0';
+        char* stats = shm_buf + 2560;
         abi::Sqe crd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(cfd), 0, 48, 0, 76);
-        crd.flags = abi::kSqeFlagShm;
+        crd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         crd.aux[0] = shm_id;
         crd.offset = 2560;
-        usr::ring_call(ring, crd);
+        const int32_t stats_bytes = ring_call_retry(ring, crd);
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 77));
 
+        const bool stats_ok = stats_bytes > 0 && static_cast<uint32_t>(stats_bytes) <= crd.len;
+        if (stats_ok) stats[stats_bytes] = '\0';
+
         pos = 0;
-        pos = usr::append_str(line, pos, data_ok ? "[sh] kpfs_v3 OK (dir=2 big=1200B/3blk " : "[sh] kpfs_v3 FAIL (");
-        pos = usr::append_str(line, pos, shm_buf + 2560);
+        pos = usr::append_str(line, pos, (data_ok && stats_ok)
+                                         ? "[sh] kpfs_v3 OK (dir=2 big=1200B/3blk "
+                                         : "[sh] kpfs_v3 FAIL (");
+        pos = usr::append_str(line, pos, stats_ok ? stats : "/fs/cache read failed");
         pos = usr::append_str(line, pos, ")\n");
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
