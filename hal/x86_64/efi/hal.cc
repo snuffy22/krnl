@@ -1509,7 +1509,10 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         } else if (caller && g_current_task[cpu] == caller) {
             caller->rax = static_cast<uint64_t>(-1);
         }
-        const bool same_task = (from_user && caller != nullptr && g_current_task[cpu] == caller);
+        // A reused slot may now contain an initial or interrupt frame.
+        // Only syscall frames may discard RCX and R11 on SYSRET.
+        const bool same_task = (from_user && caller != nullptr && g_current_task[cpu] == caller &&
+                                caller->vector == 0x80);
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return same_task ? 1ULL : 0ULL;
     }
