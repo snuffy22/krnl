@@ -512,7 +512,6 @@ enum class TaskState : uint8_t {
     kRunnable = 1,
     kExited   = 2,
     kBlocked  = 3,
-    kStopped  = 4,
 };
 
 constexpr size_t kMaxFds = 16;
@@ -673,6 +672,16 @@ struct Task {
     bool is_server;
     bool is_thread;
     TaskState state;
+    // Job control is independent of the wait reason. A concurrent syscall
+    // or IPC reply can change state while the task remains stopped.
+    bool stopped;
+    bool runnable() const { return state == TaskState::kRunnable && !stopped; }
+    char status_char() const {
+        if (state == TaskState::kExited) return 'Z';
+        if (stopped) return 'T';
+        if (state == TaskState::kRunnable) return 'R';
+        return state == TaskState::kBlocked ? 'B' : '?';
+    }
 };
 
 Task g_tasks[kMaxTasks];
@@ -761,7 +770,7 @@ void kick_idle_cpu_for(size_t task_idx) {
     if (g_online_cpu_count <= 1u || !g_hal || !g_hal->ipi_send) return;
     if (task_idx >= g_task_count) return;
     const Task& t = g_tasks[task_idx];
-    if (t.state != TaskState::kRunnable || t.running_on_cpu >= 0) return;
+    if (!t.runnable() || t.running_on_cpu >= 0) return;
     const hal::CpuId me = current_cpu();
     const uint32_t aff = (t.cpu_affinity != 0) ? t.cpu_affinity : g_online_cpu_mask;
     if (t.last_cpu != me && t.last_cpu < hal::kMaxCpus &&
@@ -799,7 +808,7 @@ void kick_idle_cpu_for(size_t task_idx) {
 inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     if (idx >= g_task_count) return false;
     const Task& t = g_tasks[idx];
-    if (t.state != TaskState::kRunnable) return false;
+    if (!t.runnable()) return false;
     if (t.running_on_cpu != -1 && t.running_on_cpu != static_cast<int32_t>(cpu)) return false;
     const uint32_t aff = (t.cpu_affinity != 0) ? t.cpu_affinity : g_online_cpu_mask;
     return (aff & (1u << cpu)) != 0;
@@ -921,7 +930,7 @@ bool any_client_alive() {
 
 bool any_server_runnable() {
     for (size_t i = 0; i < g_task_count; ++i) {
-        if (g_tasks[i].is_server && g_tasks[i].state == TaskState::kRunnable) {
+        if (g_tasks[i].is_server && g_tasks[i].runnable()) {
             return true;
         }
     }
@@ -2038,7 +2047,17 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (n > sizeof(tmp)) n = sizeof(tmp);
         const uint32_t avail = kPipeBufCap - (p.tail - p.head);
         if (n > avail) n = avail;
-        if (n == 0) return abi::kErrAgain;
+        if (n == 0) {
+            // A producer may fill the pipe before the shell has spawned the
+            // next stage on another CPU. Wake on a read or last reader close.
+            if (sqe.len && (sqe.flags & abi::kSqeFlagWaitReply)) {
+                t->state = TaskState::kBlocked;
+                t->blocked_pipe_idx = static_cast<int32_t>(pidx);
+                t->blocked_pipe_dir = 2;
+                *should_resched = true;
+            }
+            return abi::kErrAgain;
+        }
         if (!g_hal->copy_from_user(tmp, static_cast<hal::VirtAddr>(sqe.addr), n)) {
             return abi::kErrPerm;
         }
@@ -2132,18 +2151,24 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         ++svc.tail;
         wake_service_waiters(fd.service_idx);
     }
-    if ((sqe.flags & abi::kSqeFlagWaitReply) != 0) {
+    // On SMP an exiting disk program can race cons-srv on the same UART.
+    // Keep its inline write completion, but let the console drain before
+    // resuming the caller. Pipes and redirected output do not use this path.
+    const bool wait_reply = (sqe.flags & abi::kSqeFlagWaitReply) != 0;
+    const bool drain_console = t->reserve_stdio && svc.owner_task_idx != current_idx_ref() &&
+                               str_eq(svc.path, svc.path_len, "/dev/cons");
+    if (wait_reply || drain_console) {
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
-        t->blocked_needs_reply = true;
+        t->blocked_needs_reply = wait_reply;
         t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
         *should_resched = true;
-        return abi::kErrAgain;
+        if (wait_reply) return abi::kErrAgain;
     }
     return static_cast<int32_t>(len);
 }
@@ -2247,7 +2272,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 : g_tasks[i].last_cpu;
             out.fmt("#%u %s st=%c c=%u t=%u sw=%u sys=%u pg=%u\n",
                     g_tasks[i].id, g_tasks[i].name,
-                    g_tasks[i].state == TaskState::kRunnable ? 'R' : 'B',
+                    g_tasks[i].status_char(),
                     core, g_tasks[i].cpu_ticks, g_tasks[i].switches, g_tasks[i].syscalls,
                     static_cast<uint32_t>(g_tasks[i].owned_page_count));
         }
@@ -2267,7 +2292,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 : g_tasks[i].last_cpu;
             out.fmt("#%u:%s(%c,c=%u,t=%u,sw=%u,pg=%u,fds=%u)",
                     g_tasks[i].id, g_tasks[i].name,
-                    g_tasks[i].state == TaskState::kRunnable ? 'R' : 'B',
+                    g_tasks[i].status_char(),
                     core, g_tasks[i].cpu_ticks, g_tasks[i].switches,
                     static_cast<uint32_t>(g_tasks[i].owned_page_count), nfd);
         }
@@ -2733,10 +2758,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kProcStatus) {
         Task* target = find_task_by_id(fd.server_fid);
         if (!target) return abi::kErrNoEnt;
-        const char st = (target->state == TaskState::kRunnable) ? 'R'
-                      : (target->state == TaskState::kBlocked)  ? 'B'
-                      : (target->state == TaskState::kStopped)  ? 'T'
-                      : (target->state == TaskState::kExited)   ? 'Z' : '?';
+        const char st = target->status_char();
         kern::String out;
         const uint32_t core = (target->running_on_cpu >= 0)
             ? static_cast<uint32_t>(target->running_on_cpu)
@@ -2836,10 +2858,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         kern::String out;
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kUnused) continue;
-            const char st = (g_tasks[i].state == TaskState::kRunnable) ? 'R'
-                          : (g_tasks[i].state == TaskState::kBlocked)  ? 'B'
-                          : (g_tasks[i].state == TaskState::kStopped)  ? 'T'
-                          : (g_tasks[i].state == TaskState::kExited)   ? 'Z' : '?';
+            const char st = g_tasks[i].status_char();
             if (!out.empty()) out += ' ';
             out.fmt("#%u %s %c", g_tasks[i].id, g_tasks[i].name, st);
         }
@@ -3170,11 +3189,43 @@ int32_t handle_socketpair(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+// cons-srv drives the UART outside the kernel lock. If another CPU exits
+// a task mid-write, print the exit record after the console replies. Never
+// block task teardown or defer fault diagnostics on the console server.
+static uint32_t g_console_write_req;
+static uint32_t g_console_write_owner;
+struct ExitRecord { uint32_t id, code; };
+static ExitRecord g_pending_exits[kMaxTasks];
+static size_t g_pending_exit_count;
+
+void log_task_exit(uint32_t id, uint32_t code) {
+    if (g_console_write_req && g_pending_exit_count < kMaxTasks) {
+        g_pending_exits[g_pending_exit_count++] = {id, code};
+        return;
+    }
+    kwrite("[kern] task #");
+    kwrite_uint(id);
+    kwrite(" exited (code=");
+    kwrite_uint(code);
+    kwrite(")\n");
+}
+
+void finish_console_write() {
+    g_console_write_req = 0;
+    for (size_t i = 0; i < g_pending_exit_count; ++i)
+        log_task_exit(g_pending_exits[i].id, g_pending_exits[i].code);
+    g_pending_exit_count = 0;
+}
+
 int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     ServiceEndpoint& svc = g_services[endpoint];
     abi::IpcMsg& msg = svc.queue[svc.head % kServiceQueueCap];
     msg.reserved = (msg.reserved & 0xFFFF0000u) | endpoint;
     if (!g_hal->copy_to_user(dst, &msg, sizeof(msg))) return abi::kErrPerm;
+    if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) && str_eq(svc.path, svc.path_len, "/dev/cons")) {
+        g_console_write_req = msg.req_id;
+        g_console_write_owner = svc.owner_task_idx;
+    }
     ++svc.head;
     if (svc.head == svc.tail) g_ready_services &= ~(1ULL << endpoint);
     return static_cast<int32_t>(sizeof(msg));
@@ -3225,6 +3276,7 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle == 0) {
         return abi::kErrInval;
     }
+    if (sqe.handle == g_console_write_req && current_idx_ref() == g_console_write_owner) finish_console_write();
     ++g_ipc_replies;
     wake_req_waiters(sqe.handle, static_cast<int32_t>(sqe.op_flags), static_cast<uint32_t>(current_idx_ref()));
     return abi::kErrOk;
@@ -4241,6 +4293,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.uid = parent ? parent->uid : 0u;
     t.gid = parent ? parent->gid : 0u;
     t.exit_code = 0;
+    t.stopped = false;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
@@ -4541,6 +4594,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
         if (!svc.active) continue;
         const bool match = remote_only ? (svc.remote_cpu != 0) : (svc.remote_cpu == 0 && svc.owner_task_idx == owner_idx);
         if (!match) continue;
+        if (str_eq(svc.path, svc.path_len, "/dev/cons")) finish_console_write();
         while (svc.head != svc.tail) {
             const abi::IpcMsg& m = svc.queue[svc.head % kServiceQueueCap];
             wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
@@ -4638,7 +4692,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
     if (t.state == TaskState::kUnused || t.state == TaskState::kExited) return;
     if (sig == 0 || sig > 31) return;
     if (sig == abi::kSigTstp) {
-        t.state = TaskState::kStopped;
+        t.stopped = true;
         if (t.running_on_cpu >= 0 && t.running_on_cpu != static_cast<int32_t>(current_cpu()) &&
             g_hal && g_hal->ipi_send) {
             __atomic_store_n(&g_per_cpu[t.running_on_cpu].need_resched, 1u, __ATOMIC_RELEASE);
@@ -4647,8 +4701,8 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         return;
     }
     if (sig == abi::kSigCont) {
-        if (t.state == TaskState::kStopped) {
-            t.state = TaskState::kRunnable;
+        if (t.stopped) {
+            t.stopped = false;
             kick_idle_cpu_for(task_idx);
         }
         return;
@@ -5607,6 +5661,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.uid = parent->uid;
     t.gid = parent->gid;
     t.exit_code = 0;
+    t.stopped = false;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
@@ -5751,6 +5806,7 @@ int32_t handle_fork(Task* parent, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.gid = parent->gid;
     for (size_t i = 0; i < kMaxFds; ++i) child.fds[i] = FdEntry{FdKind::kNone, 0, 0, 0};
     child.exit_code = 0;
+    child.stopped = false;
     child.blocked_svc_idx = -1;
     child.blocked_req_id = 0;
     child.blocked_wait_tid = -1;
@@ -6364,11 +6420,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             cleanup_task_services(static_cast<uint32_t>(current_idx_ref()), false);
             close_task_fds(*t);
             wake_task_waiters(t->id);
-            kwrite("[kern] task #");
-            kwrite_uint(t->id);
-            kwrite(" exited (code=");
-            kwrite_uint(t->exit_code);
-            kwrite(")\n");
+            log_task_exit(t->id, t->exit_code);
             *should_resched = true;
             return abi::kErrOk;
     }
@@ -6965,7 +7017,7 @@ void on_timer_tick() {
         }
     }
     bool need_preempt = (cur_idx >= g_task_count ||
-                         g_tasks[cur_idx].state != TaskState::kRunnable ||
+                         !g_tasks[cur_idx].runnable() ||
                          g_tasks[cur_idx].time_slice == 0);
     if (!need_preempt) {
         for (size_t i = 0; i < g_task_count; ++i) {
@@ -7000,10 +7052,30 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
         Task* caller = current_task();
         if (!caller) return abi::kErrInval;
         const size_t caller_idx = g_per_cpu[cpu].current_idx;
+        const auto switches = g_per_cpu[cpu].switches;
+        // The idle scheduler drops the lock. Another CPU may reap the
+        // caller and reuse its slot, or run it through a different syscall.
+        // HALs compare frame pointers, so preserve the new frame's return
+        // register even if the slot address happens to match.
+        auto resume_result = [&](intptr_t result) {
+            if (g_per_cpu[cpu].switches != switches && g_per_cpu[cpu].current_idx == caller_idx)
+                return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
+            return result;
+        };
+        // A remote signal may have terminated the caller while this CPU
+        // was entering the kernel, before the reschedule IPI arrived.
+        if (caller->state == TaskState::kExited) {
+            schedule_next();
+            return resume_result(0);
+        }
         const bool in_signal = caller->in_signal;
         const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
-        // Only touch caller if this CPU is still running caller (not switched away).
-        if (g_per_cpu[cpu].current_idx == caller_idx) {
+        if (g_per_cpu[cpu].switches == switches && g_per_cpu[cpu].current_idx == caller_idx) {
+            if (caller->stopped) {
+                if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&caller->ctx, result);
+                schedule_next();
+                return resume_result(result);
+            }
             if (!in_signal && caller->in_signal && g_hal->ctx_set_retval) {
                 g_hal->ctx_set_retval(&caller->saved_sig_ctx, result);
                 return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
@@ -7026,7 +7098,7 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
                 }
             }
         }
-        return result;
+        return resume_result(result);
     }
     return abi::kErrNotImpl;
 }
@@ -7034,7 +7106,7 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
     kern::SpinLockGuard guard(g_kern_lock);
     Task* t = current_task();
-    if (!t) {
+    if (!t || !t->runnable()) {
         schedule_next();
         return;
     }
@@ -7224,7 +7296,7 @@ void on_ipi(hal::CpuId cpu_id) {
                     }
                 }
             }
-            if (cur.state != TaskState::kRunnable) {
+            if (!cur.runnable()) {
                 schedule_next();
                 return;
             }
@@ -7375,6 +7447,7 @@ bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name
     t.uid = parent ? parent->uid : 0;
     t.gid = parent ? parent->gid : 0;
     t.exit_code = 0;
+    t.stopped = false;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
     t.blocked_wait_tid = -1;
