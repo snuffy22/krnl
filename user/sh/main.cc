@@ -3209,6 +3209,17 @@ static const char* g_ctl_path = "/dev/consctl";
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
+// A yield can immediately return on SMP while the new server is still
+// probing hardware on another CPU. Wait for its endpoint to appear.
+int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t flags) {
+    for (unsigned i = 0; i < 100; ++i) {
+        const int32_t fd = open_retry(ring, path, flags);
+        if (fd != abi::kErrNoEnt) return fd;
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 87));
+    }
+    return abi::kErrTimedOut;
+}
+
 [[gnu::noinline]] void run_fbtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
     if (sfd >= 0) {
@@ -3217,12 +3228,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                            reinterpret_cast<uintptr_t>(kStart), sizeof(kStart) - 1, 0, 86));
         usr::close(ring, sfd);
     }
-    int32_t cfd = -1;
-    for (int tries = 0; tries < 200; ++tries) {
-        cfd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
-        if (cfd >= 0) break;
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 87));
-    }
+    const int32_t cfd = open_device_when_ready(ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
 
     char* scratch = shm_buf + 2560;
     constexpr uint32_t kScratchOff = 2560;
@@ -3296,17 +3302,6 @@ static const char* g_ctl_path = "/dev/consctl";
     pos = usr::append_str(out, pos, term_ok ? " term=OK)\n" : " term=FAIL)\n");
     out[pos] = '\0';
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
-}
-
-// A yield can immediately return on SMP while the new server is still
-// probing hardware on another CPU. Wait for its endpoint to appear.
-int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t flags) {
-    for (unsigned i = 0; i < 100; ++i) {
-        const int32_t fd = open_retry(ring, path, flags);
-        if (fd != abi::kErrNoEnt) return fd;
-        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 87));
-    }
-    return abi::kErrTimedOut;
 }
 
 [[gnu::noinline]] void run_hidtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
@@ -3684,12 +3679,7 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
 
         char mac_str[24]{};
         bool mac_ok = false;
-        int32_t afd = -1;
-        for (int tries = 0; tries < 250; ++tries) {
-            afd = usr::p9_open(ring, "/dev/ether0/addr", abi::kOpenRead);
-            if (afd >= 0) break;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 98));
-        }
+        const int32_t afd = open_device_when_ready(ring, "/dev/ether0/addr", abi::kOpenRead);
         if (afd >= 0) {
             scratch[0] = '\0';
             abi::Sqe rda = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(afd), 0, 32, 0, 99);
@@ -3828,12 +3818,7 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
         }
 
         bool mbr_ok = false;
-        int32_t rfd = -1;
-        for (int tries = 0; tries < 250; ++tries) {
-            rfd = usr::p9_open(ring, "/dev/rawblk0", abi::kOpenRead);
-            if (rfd >= 0) break;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 103));
-        }
+        const int32_t rfd = open_device_when_ready(ring, "/dev/rawblk0", abi::kOpenRead);
         if (rfd >= 0) {
             for (size_t i = 0; i < 512; ++i) scratch[i] = 0;
             abi::Sqe rdb = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(rfd), 0, 512, 0, 104);
@@ -3886,12 +3871,7 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
         }
         char uinfo[96]{};
         bool uinfo_ok = false;
-        int32_t ufd = -1;
-        for (int tries = 0; tries < 250; ++tries) {
-            ufd = usr::p9_open(ring, "/dev/xhci0", abi::kOpenRead);
-            if (ufd >= 0) break;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 107));
-        }
+        const int32_t ufd = open_device_when_ready(ring, "/dev/xhci0", abi::kOpenRead);
         if (ufd >= 0) {
             scratch[0] = '\0';
             abi::Sqe rdu = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ufd), 0, 80, 0, 108);
@@ -3944,12 +3924,7 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
         }
         char dinfo[96]{};
         bool dinfo_ok = false;
-        int32_t dfd = -1;
-        for (int tries = 0; tries < 250; ++tries) {
-            dfd = usr::p9_open(ring, dev_path, abi::kOpenRead);
-            if (dfd >= 0) break;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 107));
-        }
+        const int32_t dfd = open_device_when_ready(ring, dev_path, abi::kOpenRead);
         if (dfd >= 0) {
             scratch[0] = '\0';
             abi::Sqe rdd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 80, 0, 108);
