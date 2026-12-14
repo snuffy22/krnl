@@ -3166,11 +3166,43 @@ int32_t handle_socketpair(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+// cons-srv drives the UART outside the kernel lock. If another CPU exits
+// a task mid-write, print the exit record after the console replies. Never
+// block task teardown or defer fault diagnostics on the console server.
+static uint32_t g_console_write_req;
+static uint32_t g_console_write_owner;
+struct ExitRecord { uint32_t id, code; };
+static ExitRecord g_pending_exits[kMaxTasks];
+static size_t g_pending_exit_count;
+
+void log_task_exit(uint32_t id, uint32_t code) {
+    if (g_console_write_req && g_pending_exit_count < kMaxTasks) {
+        g_pending_exits[g_pending_exit_count++] = {id, code};
+        return;
+    }
+    kwrite("[kern] task #");
+    kwrite_uint(id);
+    kwrite(" exited (code=");
+    kwrite_uint(code);
+    kwrite(")\n");
+}
+
+void finish_console_write() {
+    g_console_write_req = 0;
+    for (size_t i = 0; i < g_pending_exit_count; ++i)
+        log_task_exit(g_pending_exits[i].id, g_pending_exits[i].code);
+    g_pending_exit_count = 0;
+}
+
 int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     ServiceEndpoint& svc = g_services[endpoint];
     abi::IpcMsg& msg = svc.queue[svc.head % kServiceQueueCap];
     msg.reserved = (msg.reserved & 0xFFFF0000u) | endpoint;
     if (!g_hal->copy_to_user(dst, &msg, sizeof(msg))) return abi::kErrPerm;
+    if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) && str_eq(svc.path, svc.path_len, "/dev/cons")) {
+        g_console_write_req = msg.req_id;
+        g_console_write_owner = svc.owner_task_idx;
+    }
     ++svc.head;
     if (svc.head == svc.tail) g_ready_services &= ~(1ULL << endpoint);
     return static_cast<int32_t>(sizeof(msg));
@@ -3221,6 +3253,7 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle == 0) {
         return abi::kErrInval;
     }
+    if (sqe.handle == g_console_write_req && current_idx_ref() == g_console_write_owner) finish_console_write();
     ++g_ipc_replies;
     wake_req_waiters(sqe.handle, static_cast<int32_t>(sqe.op_flags), static_cast<uint32_t>(current_idx_ref()));
     return abi::kErrOk;
@@ -4537,6 +4570,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
         if (!svc.active) continue;
         const bool match = remote_only ? (svc.remote_cpu != 0) : (svc.remote_cpu == 0 && svc.owner_task_idx == owner_idx);
         if (!match) continue;
+        if (str_eq(svc.path, svc.path_len, "/dev/cons")) finish_console_write();
         while (svc.head != svc.tail) {
             const abi::IpcMsg& m = svc.queue[svc.head % kServiceQueueCap];
             wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
@@ -6360,11 +6394,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             cleanup_task_services(static_cast<uint32_t>(current_idx_ref()), false);
             close_task_fds(*t);
             wake_task_waiters(t->id);
-            kwrite("[kern] task #");
-            kwrite_uint(t->id);
-            kwrite(" exited (code=");
-            kwrite_uint(t->exit_code);
-            kwrite(")\n");
+            log_task_exit(t->id, t->exit_code);
             *should_resched = true;
             return abi::kErrOk;
     }

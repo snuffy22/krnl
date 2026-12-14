@@ -74,7 +74,6 @@ int32_t wait_retry(abi::IoRing& ring, int32_t tid, int max_tries = kMaxRingRetri
                            max_tries);
 }
 
-size_t g_tx_off = 0;
 uint32_t g_tx_shm_id = 0;
 char* g_tx_shm_buf = nullptr;
 bool g_interactive = false;
@@ -712,19 +711,18 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     char* sbuf = (g_tx_shm_buf != nullptr) ? g_tx_shm_buf : shm_buf;
     size_t idx = 0;
     while (s[idx] != '\0') {
-        const size_t off = g_tx_off;
-        g_tx_off = (g_tx_off + 256) & 4095; // 16 non-overlapping 256 B chunks matching kServiceQueueCap=16
         size_t n = 0;
         while (s[idx] != '\0' && n < 240) {
-            sbuf[off + n] = s[idx];
+            sbuf[n] = s[idx];
             ++n;
             ++idx;
         }
         abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
                                     0, static_cast<uint32_t>(n), 0, 50);
-        zc.flags = abi::kSqeFlagShm;
+        // Finish the echo before reusing the page or starting a command
+        // whose kernel spawn/exit messages also go to the UART.
+        zc.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
         zc.aux[0] = sid;
-        zc.offset = off;
         (void)ring_call_retry(ring, zc);
     }
 }
