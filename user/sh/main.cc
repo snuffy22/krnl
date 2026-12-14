@@ -3298,6 +3298,17 @@ static const char* g_ctl_path = "/dev/consctl";
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
+// A yield can immediately return on SMP while the new server is still
+// probing hardware on another CPU. Wait for its endpoint to appear.
+int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t flags) {
+    for (unsigned i = 0; i < 100; ++i) {
+        const int32_t fd = open_retry(ring, path, flags);
+        if (fd != abi::kErrNoEnt) return fd;
+        (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 87));
+    }
+    return abi::kErrTimedOut;
+}
+
 [[gnu::noinline]] void run_hidtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
     if (sfd >= 0) {
@@ -3306,12 +3317,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                            reinterpret_cast<uintptr_t>(kStart), sizeof(kStart) - 1, 0, 86));
         usr::close(ring, sfd);
     }
-    int32_t cfd = -1;
-    for (int tries = 0; tries < 200; ++tries) {
-        cfd = usr::p9_open(ring, "/dev/hidctl", abi::kOpenRead | abi::kOpenWrite);
-        if (cfd >= 0) break;
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 87));
-    }
+    const int32_t cfd = open_device_when_ready(ring, "/dev/hidctl", abi::kOpenRead | abi::kOpenWrite);
 
     char* scratch = shm_buf + 2560;
     constexpr uint32_t kScratchOff = 2560;
@@ -3431,13 +3437,7 @@ static const char* g_ctl_path = "/dev/consctl";
                                            reinterpret_cast<uintptr_t>(kStart), sizeof(kStart) - 1, 0, 86));
         usr::close(ring, sfd);
     }
-    // Wait briefly for devmgr to register /dev/drivers.
-    int32_t dfd = -1;
-    for (int tries = 0; tries < 200; ++tries) {
-        dfd = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead);
-        if (dfd >= 0) break;
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 87));
-    }
+    const int32_t dfd = open_device_when_ready(ring, "/dev/drivers", abi::kOpenRead);
 
     uint32_t devs = 0;
     uint32_t bound = 0;
@@ -5404,9 +5404,10 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         auto ctl_write = [&](const char* s) {
             const int32_t cfd = usr::p9_open(ring, "/dev/consctl", abi::kOpenWrite);
             if (cfd >= 0) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
-                                                   reinterpret_cast<uintptr_t>(s),
-                                                   static_cast<uint32_t>(usr::cstr_len(s)), 0, 95));
+                abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
+                                            reinterpret_cast<uintptr_t>(s), usr::cstr_len(s), 0, 95);
+                wr.flags = abi::kSqeFlagWaitReply;
+                (void)ring_call_retry(ring, wr);
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 95));
             }
         };
@@ -6647,6 +6648,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "sleep 20");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/7/status");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/7/fds");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/perf");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "top");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "audit");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "svc");

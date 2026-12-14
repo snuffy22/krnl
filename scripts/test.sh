@@ -123,9 +123,9 @@ for arch in "${TARGETS[@]}"; do
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
-        '\[sh\] pid=7 name=sh state=R core=0 pages=[0-9]+ caps=0x[0-9a-f]+' \
+        '\[sh\] pid=7 name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] 0:svc\(/dev/cons\) 1:ticks' \
-        '#7:sh\(R,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
+        '#7:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
         '\[sh\] cap_audit OK \(init=0x7f cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
         '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
@@ -159,42 +159,18 @@ for arch in "${TARGETS[@]}"; do
     done
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86_64" ]]; then
-        if ! echo "${out}" | grep -Eq "\[smp\] core 1 executed U-mode task \(aspace=1, syscalls=4\) OK"; then
-            echo "FAIL (${arch}): missing Core 1 U-mode execution"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
-        fi
-        if ! echo "${out}" | grep -Eq "\[smp\] core 0 <-> core 1 inter-core IPI ping/pong OK \(reply=0x1235\)"; then
-            echo "FAIL (${arch}): missing SMP inter-core ping/pong"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
-        fi
-        if ! echo "${out}" | grep -Eq "\[smp\] core 1 multi-kernel scheduler running tmpfs-srv \(/tmp/note\)"; then
-            echo "FAIL (${arch}): missing Core 1 multi-kernel tmpfs-srv"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
-        fi
-        if ! echo "${out}" | grep -Eq "xcore_ipc=[1-9]"; then
-            echo "FAIL (${arch}): missing cross-core IPC replies"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
-        fi
-        if ! echo "${out}" | grep -Eq "\[smp\] core 1 dynamically executed & reaped task #[0-9]+ \(c1_pmm_free=16\)"; then
-            echo "FAIL (${arch}): missing dynamic Core 1 kSpawn & reap"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
-        fi
-        if ! echo "${sh_out}" | grep -Eq "c1\(t=[0-9]+,ran=[2-9]"; then
-            echo "FAIL (${arch}): missing Core 1 per-core /proc/top accounting"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
-        fi
+        # Both CPUs now run the same scheduler. Check the boot-time IPI
+        # test and actual user-mode activity on CPU 1 via /proc/perf.
+        for pattern in \
+            '\[smp\] online_cpus=2 mask=0x3 ipi_all=OK' \
+            'cpu1 t=[0-9]+ sw=[1-9][0-9]* sys=[1-9][0-9]* ipi=[0-9]+ idle=[01]'
+        do
+            if ! grep -Eq "${pattern}" <<<"${sh_out}" && ! grep -Eq "${pattern}" <<<"${out}"; then
+                echo "FAIL (${arch}): missing SMP evidence: ${pattern}"
+                echo "${out}"
+                exit 1
+            fi
+        done
     fi
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
@@ -240,7 +216,7 @@ for arch in "${TARGETS[@]}"; do
             echo "${out}"
             exit 1
         fi
-        if ! echo "${out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14\)" && ! echo "${sh_out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14\)"; then
+        if ! echo "${out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14( |\))" && ! echo "${sh_out}" | grep -Eq "state=ESTABLISHED wire_tcp=1 tx=14( |\))"; then
             echo "FAIL (${arch}): missing real wire IPv4/TCP segment output"
             echo "--- Full output ---"
             echo "${out}"
@@ -259,7 +235,7 @@ for arch in "${TARGETS[@]}"; do
             "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1" \
             "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok" \
             "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[2-9]" \
-            "state=ESTABLISHED wire_tcp=1 tx=14\)" \
+            "state=ESTABLISHED wire_tcp=1 tx=14( |\))" \
             "virtio-blk\(.*virtio-net\("
         do
             if ! grep -Eq "${netpat}" <<<"${out}" && ! grep -Eq "${netpat}" <<<"${sh_out}"; then
@@ -309,7 +285,7 @@ for pat in \
     '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02 udp_tx=1' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
     '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
-    'state=ESTABLISHED wire_tcp=1 tx=14\)' \
+    'state=ESTABLISHED wire_tcp=1 tx=14( |\))' \
     '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:56 tx=OK\)' \
     '\[sh\] exit 0'
 do
