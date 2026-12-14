@@ -2044,7 +2044,17 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (n > sizeof(tmp)) n = sizeof(tmp);
         const uint32_t avail = kPipeBufCap - (p.tail - p.head);
         if (n > avail) n = avail;
-        if (n == 0) return abi::kErrAgain;
+        if (n == 0) {
+            // A producer may fill the pipe before the shell has spawned the
+            // next stage on another CPU. Wake on a read or last reader close.
+            if (sqe.len && (sqe.flags & abi::kSqeFlagWaitReply)) {
+                t->state = TaskState::kBlocked;
+                t->blocked_pipe_idx = static_cast<int32_t>(pidx);
+                t->blocked_pipe_dir = 2;
+                *should_resched = true;
+            }
+            return abi::kErrAgain;
+        }
         if (!g_hal->copy_from_user(tmp, static_cast<hal::VirtAddr>(sqe.addr), n)) {
             return abi::kErrPerm;
         }
@@ -2138,18 +2148,24 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         ++svc.tail;
         wake_service_waiters(fd.service_idx);
     }
-    if ((sqe.flags & abi::kSqeFlagWaitReply) != 0) {
+    // On SMP an exiting disk program can race cons-srv on the same UART.
+    // Keep its inline write completion, but let the console drain before
+    // resuming the caller. Pipes and redirected output do not use this path.
+    const bool wait_reply = (sqe.flags & abi::kSqeFlagWaitReply) != 0;
+    const bool drain_console = t->reserve_stdio && svc.owner_task_idx != current_idx_ref() &&
+                               str_eq(svc.path, svc.path_len, "/dev/cons");
+    if (wait_reply || drain_console) {
         t->state = TaskState::kBlocked;
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
-        t->blocked_needs_reply = true;
+        t->blocked_needs_reply = wait_reply;
         t->blocked_deadline_ticks = service_is_streaming(svc) ? 0 : (g_timer_ticks + kIpcReplyTimeoutTicks);
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
         *should_resched = true;
-        return abi::kErrAgain;
+        if (wait_reply) return abi::kErrAgain;
     }
     return static_cast<int32_t>(len);
 }
