@@ -12,6 +12,7 @@ extern char _trap_stack_top[];
 
 void hal_gdt_flush(uint32_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp);
+[[noreturn]] void hal_resume_user_frame_asm(const void* tf, uint32_t kstack_top);
 void hal_irq0_entry();
 void hal_irq1_entry();
 void hal_irq2_entry();
@@ -38,6 +39,7 @@ void hal_irq22_entry();
 void hal_irq23_entry();
 void hal_syscall_entry();
 void hal_ipi_entry();
+void hal_lapic_timer_entry();
 void hal_spurious_entry();
 void hal_exc_gp_entry();
 void hal_exc_pf_entry();
@@ -676,6 +678,7 @@ void init_idt_and_pic() {
     for (uint8_t i = 0; i < 24; ++i) set_idt_gate(static_cast<uint8_t>(0x20 + i), irq_entries[i], 0x8E);
     set_idt_gate(0x80, hal_syscall_entry, 0xEE);
     set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
+    set_idt_gate(0xF1, hal_lapic_timer_entry, 0x8E);
     set_idt_gate(0xFF, hal_spurious_entry, 0x8E);
 
     g_idt_ptr.limit = sizeof(g_idt) - 1;
@@ -709,6 +712,12 @@ uint64_t timer_now() {
 }
 
 void timer_set_next(uint64_t deadline_ticks) {
+    if (current_cpu_id() != 0 && g_lapic_base != 0) {
+        lapic_w32(0x3E0u, 0x03u);       // Divide by 16
+        lapic_w32(0x320u, 0x000000F1u); // LVT Timer: one-shot, unmasked, vector 0xF1
+        lapic_w32(0x380u, 100000u);     // Initial count (~10ms on QEMU LAPIC)
+        return;
+    }
     uint32_t pit_delta = 1u;
     if (g_hpet.active) {
         const uint64_t now = hal::hpet_read_counter(g_hpet);
@@ -811,6 +820,7 @@ struct TrapFrame {
     uint32_t eip, cs, eflags, user_esp, user_ss;
 };
 
+static_assert(sizeof(TrapFrame) == 76, "TrapFrame size must match hal_resume_user_frame_asm");
 static_assert(sizeof(TrapFrame) <= sizeof(hal::TaskContext), "TaskContext too small");
 TrapFrame* g_current_task[hal::kMaxCpus]{};
 hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
@@ -860,6 +870,14 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         asm volatile("fnsave %0" : "=m"(*g_current_ctx[cpu]->fpu) :: "memory");
         g_current_ctx[cpu]->fpu_valid = 1;
     }
+    if (!ctx) {
+        g_current_ctx[cpu] = nullptr;
+        g_current_task[cpu] = nullptr;
+        g_current_aspace[cpu] = hal::kInvalidAspace;
+        aspace_switch(hal::kInvalidAspace);
+        tss_set_io_bitmap(cpu, false);
+        return;
+    }
     if (ctx != g_current_ctx[cpu]) {
         if (ctx->fpu_valid) {
             asm volatile("frstor %0" : : "m"(*ctx->fpu) : "memory");
@@ -878,7 +896,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 [[noreturn]] void task_run_current() {
     const uint32_t cpu = current_cpu_id();
     aspace_switch(g_current_aspace[cpu]);
-    hal_enter_user_mode_asm(g_current_task[cpu]->eip, g_current_task[cpu]->user_esp);
+    hal_resume_user_frame_asm(g_current_task[cpu], g_tss[cpu].esp0);
 }
 
 uint32_t cpu_to_apic_id(hal::CpuId cpu) {
@@ -1051,6 +1069,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
+    if (frame->vector == 0xF1) {
+        lapic_eoi();
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];
+        return;
+    }
+
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
         if (g_use_ioapic) lapic_eoi();
@@ -1086,9 +1111,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     if (frame->vector == 0x80) {
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->eax, frame->ebx, frame->ecx, frame->edx);
-            if (caller) caller->eax = static_cast<uint32_t>(res);
-            else frame->eax = static_cast<uint32_t>(res);
-        } else if (caller) {
+            if (caller && g_current_task[cpu] == caller) caller->eax = static_cast<uint32_t>(res);
+            else if (!caller) frame->eax = static_cast<uint32_t>(res);
+        } else if (caller && g_current_task[cpu] == caller) {
             caller->eax = static_cast<uint32_t>(-1);
         }
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];

@@ -350,6 +350,8 @@ struct GcnDev {
 
     // Reserved VRAM tail offsets & CPU VAs
     uint32_t     vb_vram_off = 0;
+    uint32_t     last_z_clear_off = 0xFFFFFFFFu;
+    uint32_t     last_z_clear_h = 0u;
     uintptr_t    vb_va = 0;
     uint32_t     vb_write_off = 0;
     uint32_t     shader_vram_off = 0;
@@ -1887,18 +1889,30 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
                       (z_write || ((st & abi::k3dStateDepthWrite) != 0u));
     const bool st_en = (z_vram_off != 0xFFFFFFFFu && z_vram_off < d->base.vram_bytes) &&
                        d->z24s8 && ((st & abi::k3dStateStencilTest) != 0u);
-    const bool has_z = (z_en || z_wr || st_en);
+    bool has_z = (z_en || z_wr || st_en);
     if (d->state_dirty || d->last_z_off != (has_z ? z_vram_off : 0xFFFFFFFFu)) {
-        if (has_z) {
+        uint32_t z_h = fb_h;
+        if (has_z && d->last_z_clear_off == z_vram_off && d->last_z_clear_h > 0u && d->last_z_clear_h < z_h) {
+            z_h = d->last_z_clear_h;
+        }
+        const uint32_t pitch_tile = ((pitch_px + 7u) >> 3);
+        const uint32_t height_tile = ((z_h + 7u) >> 3);
+        const uint32_t slice_tile = pitch_tile * height_tile;
+        // Inside a 4B/px Z24S8 BO, place Z_16 (2B/px) at offset 0 and S_8 (1B/px) right after it (256B aligned).
+        const uint64_t z16_bytes = ((static_cast<uint64_t>(pitch_tile) * 8u * height_tile * 8u * 2u) + 255u) & ~uint64_t(255u);
+        const uint64_t s8_bytes  = d->z24s8 ? (static_cast<uint64_t>(pitch_tile) * 8u * height_tile * 8u) : 0u;
+        const uint64_t bo_limit  = static_cast<uint64_t>(pitch_px) * z_h * (d->z24s8 ? 4u : 2u);
+        const bool z_fits = has_z &&
+                            (static_cast<uint64_t>(z_vram_off) + z16_bytes <= d->base.vram_bytes) &&
+                            (z16_bytes <= bo_limit);
+        const bool s_fits = z_fits && d->z24s8 &&
+                            (static_cast<uint64_t>(z_vram_off) + z16_bytes + s8_bytes <= d->base.vram_bytes) &&
+                            (z16_bytes + s8_bytes <= bo_limit);
+        if (z_fits) {
             const uint64_t db_mc = d->vram_mc_base + z_vram_off;
-            const uint32_t pitch_tile = ((pitch_px + 7u) >> 3);
-            const uint32_t height_tile = ((fb_h + 7u) >> 3);
-            const uint32_t slice_tile = pitch_tile * height_tile;
-            // Inside a 4B/px Z24S8 BO, place Z_16 (2B/px) at offset 0 and S_8 (1B/px) right after it (4KiB aligned).
-            const uint32_t z16_bytes = ((pitch_tile * 8u * height_tile * 8u * 2u) + 4095u) & ~4095u;
             const uint64_t st_mc = db_mc + z16_bytes;
             pm4_set_context_reg(emit, kCtxDbZInfo, kGcnDepthFmt16);
-            pm4_set_context_reg(emit, kCtxDbStencilInfo, d->z24s8 ? 1u : 0u);
+            pm4_set_context_reg(emit, kCtxDbStencilInfo, s_fits ? 1u : 0u);
             pm4_set_context_reg(emit, kCtxDbZReadBase, static_cast<uint32_t>(db_mc >> 8));
             pm4_set_context_reg(emit, kCtxDbZWriteBase, static_cast<uint32_t>(db_mc >> 8));
             pm4_set_context_reg(emit, kCtxDbStencilReadBase, static_cast<uint32_t>(st_mc >> 8));
@@ -1907,6 +1921,7 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
             pm4_set_context_reg(emit, kCtxDbDepthSlice, (slice_tile > 0u ? slice_tile - 1u : 0u) & 0x3FFFFFu);
             pm4_set_context_reg(emit, kCtxDbDepthView, 0u);
         } else {
+            has_z = false;
             pm4_set_context_reg(emit, kCtxDbZInfo, 0u);
             pm4_set_context_reg(emit, kCtxDbStencilInfo, 0u);
         }
@@ -2035,48 +2050,65 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
 // --- Hardware 2D Acceleration (CP_DMA / DMA_DATA when CP is live) ---
 bool gcn_emit_dma_copy(GcnDev* d, uint64_t dst_mc, uint64_t src_mc, uint32_t bytes) {
     if (!d->ring_ready || bytes == 0u) return false;
-    if (!gcn_ring_wait_space(d, 12u)) return false;
+    constexpr uint32_t kMaxDmaChunk = 0x1FFFFCu; // 4-byte aligned max <= 21-bit byte count (0x1FFFFF)
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
-    if (d->gen == GcnGen::kSi) {
-        // SI PACKET3_CP_DMA (5 payload dwords)
-        emit(pm4_type3(kPm4CpDma, 5u));
-        emit(static_cast<uint32_t>(src_mc & 0xFFFFFFFFu));
-        emit(static_cast<uint32_t>((src_mc >> 32) & 0xFFu) | (1u << 31)); // CP_SYNC
-        emit(static_cast<uint32_t>(dst_mc & 0xFFFFFFFFu));
-        emit(static_cast<uint32_t>((dst_mc >> 32) & 0xFFu));
-        emit(bytes & 0x1FFFFFu);
-    } else {
-        // CIK / VI PACKET3_DMA_DATA (6 payload dwords)
-        emit(pm4_type3(kPm4DmaData, 6u));
-        emit((0u << 29) | (0u << 20) | (1u << 31)); // SRC=ADDR, DST=ADDR, CP_SYNC
-        emit(static_cast<uint32_t>(src_mc & 0xFFFFFFFFu));
-        emit(static_cast<uint32_t>(src_mc >> 32));
-        emit(static_cast<uint32_t>(dst_mc & 0xFFFFFFFFu));
-        emit(static_cast<uint32_t>(dst_mc >> 32));
-        emit(bytes & 0x1FFFFFu);
+    uint32_t off = 0u;
+    while (off < bytes) {
+        const uint32_t chunk = (bytes - off > kMaxDmaChunk) ? kMaxDmaChunk : (bytes - off);
+        const uint64_t s = src_mc + off;
+        const uint64_t t = dst_mc + off;
+        if (!gcn_ring_wait_space(d, 12u)) return false;
+        if (d->gen == GcnGen::kSi) {
+            // SI PACKET3_CP_DMA (5 payload dwords)
+            emit(pm4_type3(kPm4CpDma, 5u));
+            emit(static_cast<uint32_t>(s & 0xFFFFFFFFu));
+            emit(static_cast<uint32_t>((s >> 32) & 0xFFu) | (1u << 31)); // CP_SYNC
+            emit(static_cast<uint32_t>(t & 0xFFFFFFFFu));
+            emit(static_cast<uint32_t>((t >> 32) & 0xFFu));
+            emit(chunk);
+        } else {
+            // CIK / VI PACKET3_DMA_DATA (6 payload dwords)
+            emit(pm4_type3(kPm4DmaData, 6u));
+            emit((0u << 29) | (0u << 20) | (1u << 31)); // SRC=ADDR, DST=ADDR, CP_SYNC
+            emit(static_cast<uint32_t>(s & 0xFFFFFFFFu));
+            emit(static_cast<uint32_t>(s >> 32));
+            emit(static_cast<uint32_t>(t & 0xFFFFFFFFu));
+            emit(static_cast<uint32_t>(t >> 32));
+            emit(chunk);
+        }
+        off += chunk;
+        if (off < bytes) gcn_ring_commit(d);
     }
     return true;
 }
 
 bool gcn_emit_dma_fill(GcnDev* d, uint64_t dst_mc, uint32_t data32, uint32_t bytes) {
     if (!d->ring_ready || bytes == 0u) return false;
-    if (!gcn_ring_wait_space(d, 12u)) return false;
+    constexpr uint32_t kMaxDmaChunk = 0x1FFFFCu; // 4-byte aligned max <= 21-bit byte count (0x1FFFFF)
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
-    if (d->gen == GcnGen::kSi) {
-        emit(pm4_type3(kPm4CpDma, 5u));
-        emit(data32);
-        emit((2u << 29) | (1u << 31)); // SRC_SEL=DATA(2), CP_SYNC
-        emit(static_cast<uint32_t>(dst_mc & 0xFFFFFFFFu));
-        emit(static_cast<uint32_t>((dst_mc >> 32) & 0xFFu));
-        emit(bytes & 0x1FFFFFu);
-    } else {
-        emit(pm4_type3(kPm4DmaData, 6u));
-        emit((2u << 29) | (0u << 20) | (1u << 31)); // SRC=DATA(2), DST=ADDR(0), CP_SYNC
-        emit(data32);
-        emit(0u);
-        emit(static_cast<uint32_t>(dst_mc & 0xFFFFFFFFu));
-        emit(static_cast<uint32_t>(dst_mc >> 32));
-        emit(bytes & 0x1FFFFFu);
+    uint32_t off = 0u;
+    while (off < bytes) {
+        const uint32_t chunk = (bytes - off > kMaxDmaChunk) ? kMaxDmaChunk : (bytes - off);
+        const uint64_t t = dst_mc + off;
+        if (!gcn_ring_wait_space(d, 12u)) return false;
+        if (d->gen == GcnGen::kSi) {
+            emit(pm4_type3(kPm4CpDma, 5u));
+            emit(data32);
+            emit((2u << 29) | (1u << 31)); // SRC_SEL=DATA(2), CP_SYNC
+            emit(static_cast<uint32_t>(t & 0xFFFFFFFFu));
+            emit(static_cast<uint32_t>((t >> 32) & 0xFFu));
+            emit(chunk);
+        } else {
+            emit(pm4_type3(kPm4DmaData, 6u));
+            emit((2u << 29) | (0u << 20) | (1u << 31)); // SRC=DATA(2), DST=ADDR(0), CP_SYNC
+            emit(data32);
+            emit(0u);
+            emit(static_cast<uint32_t>(t & 0xFFFFFFFFu));
+            emit(static_cast<uint32_t>(t >> 32));
+            emit(chunk);
+        }
+        off += chunk;
+        if (off < bytes) gcn_ring_commit(d);
     }
     return true;
 }
@@ -2090,9 +2122,9 @@ bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t px = rgb & 0x00FFFFFFu;
     if (x == 0u && w == pitch_px) {
         const uint64_t dst_mc = d->vram_mc_base + dst_vram_off + static_cast<uint64_t>(y) * pitch_px * 4u;
-        const uint32_t total = w * h * 4u;
-        if (total <= 0x100000u) {
-            if (!gcn_emit_dma_fill(d, dst_mc, px, total)) return false;
+        const uint64_t total64 = static_cast<uint64_t>(w) * h * 4u;
+        if (total64 <= d->base.vram_bytes - dst_vram_off && total64 <= 0xFFFFFFFFu) {
+            if (!gcn_emit_dma_fill(d, dst_mc, px, static_cast<uint32_t>(total64))) return false;
             gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
             gcn_ring_commit(d);
             return true;
@@ -2102,6 +2134,7 @@ bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         const uint64_t dst_mc = d->vram_mc_base + dst_vram_off +
                                 (static_cast<uint64_t>(y + row) * pitch_px + x) * 4u;
         if (!gcn_emit_dma_fill(d, dst_mc, px, w * 4u)) return false;
+        if ((row & 63u) == 63u) gcn_ring_commit(d);
     }
     gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
     gcn_ring_commit(d);
@@ -2122,6 +2155,7 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
         const uint64_t src_mc = d->vram_mc_base + src_vram_off +
                                 (static_cast<uint64_t>(sy + row) * pitch_px + sx) * 4u;
         if (!gcn_emit_dma_copy(d, dst_mc, src_mc, w * 4u)) return false;
+        if ((i & 63u) == 63u) gcn_ring_commit(d);
     }
     gcn_ring_commit(d);
     return true;
@@ -2156,6 +2190,7 @@ bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                                 (static_cast<uint64_t>(y + row) * pitch_px + x) * 4u;
         const uint64_t src_mc = d->vram_mc_base + d->mono_vram_off + static_cast<uint64_t>(row) * w * 4u;
         if (!gcn_emit_dma_copy(d, dst_mc, src_mc, w * 4u)) return false;
+        if ((row & 63u) == 63u) gcn_ring_commit(d);
     }
     gcn_ring_commit(d);
     return true;
@@ -2165,10 +2200,13 @@ bool gcn_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                       uint32_t w, uint32_t h, uint16_t z16) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u || z_vram_off >= d->base.vram_bytes) return false;
+    d->last_z_clear_off = z_vram_off;
+    d->last_z_clear_h   = h;
     const uint32_t zpair = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
     for (uint32_t row = 0; row < h; ++row) {
         const uint64_t dst_mc = d->vram_mc_base + z_vram_off + static_cast<uint64_t>(row) * pitch_px * 2u;
         if (!gcn_emit_dma_fill(d, dst_mc, zpair, ((w + 1u) & ~1u) * 2u)) return false;
+        if ((row & 63u) == 63u) gcn_ring_commit(d);
     }
     gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
     gcn_ring_commit(d);
@@ -2181,17 +2219,25 @@ bool gcn_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u || z_vram_off >= d->base.vram_bytes) return false;
     const uint32_t pitch_tile = ((pitch_px + 7u) >> 3);
     const uint32_t height_tile = ((h + 7u) >> 3);
-    const uint32_t z16_bytes = ((pitch_tile * 8u * height_tile * 8u * 2u) + 4095u) & ~4095u;
-    const uint32_t s8_bytes  = ((pitch_tile * 8u * height_tile * 8u) + 3u) & ~3u;
+    const uint64_t z16_bytes = ((static_cast<uint64_t>(pitch_tile) * 8u * height_tile * 8u * 2u) + 255u) & ~uint64_t(255u);
+    const uint64_t s8_bytes  = ((static_cast<uint64_t>(pitch_tile) * 8u * height_tile * 8u) + 3u) & ~uint64_t(3u);
+    const uint64_t bo_bytes  = static_cast<uint64_t>(pitch_px) * h * 4u;
+    if (z16_bytes + s8_bytes > bo_bytes ||
+        static_cast<uint64_t>(z_vram_off) + z16_bytes + s8_bytes > d->base.vram_bytes ||
+        z16_bytes > 0xFFFFFFFFu || s8_bytes > 0xFFFFFFFFu) {
+        return false;
+    }
+    d->last_z_clear_off = z_vram_off;
+    d->last_z_clear_h   = h;
     if (clear_mask & 1u) {
         const uint16_t z16 = static_cast<uint16_t>((z24_s8 >> 8) & 0xFFFFu);
         const uint32_t zpair = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
-        if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off, zpair, z16_bytes)) return false;
+        if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off, zpair, static_cast<uint32_t>(z16_bytes))) return false;
     }
     if (clear_mask & 2u) {
         const uint32_t s8 = (z24_s8 >> 24) & 0xFFu;
         const uint32_t s32 = s8 | (s8 << 8) | (s8 << 16) | (s8 << 24);
-        if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off + z16_bytes, s32, s8_bytes)) return false;
+        if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off + z16_bytes, s32, static_cast<uint32_t>(s8_bytes))) return false;
     }
     gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
     gcn_ring_commit(d);

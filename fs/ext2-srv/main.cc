@@ -27,9 +27,9 @@ uint32_t g_ext2_base_sector = 0u;
 constexpr uint32_t kExt2RootIno    = 2u;
 
 // Fallback in-memory ext2 disk for non-VirtIO targets (ppc/mips64) when LBA 2048 has no ext2 superblock.
-constexpr uint32_t kMemDiskBlocks = 128; // 128 KiB built-in fallback
+constexpr uint32_t kMemDiskBlocks = 128; // 128 KiB built-in fallback (mapped lazily only if needed)
 constexpr uint32_t kTftpDiskBlocks = 256; // 256 KiB TFTP diskless RAM-disk
-alignas(16) uint8_t g_mem_disk[kMemDiskBlocks * 1024];
+uint8_t* g_mem_disk = nullptr;
 uint8_t* g_tftp_disk = nullptr;
 bool g_use_mem_disk = false;
 char g_ctl_resp[128] = "ok\n";
@@ -55,6 +55,7 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
         const uint32_t max_sec = g_tftp_disk ? (kTftpDiskBlocks * 2) : (kMemDiskBlocks * 2);
         if (part_sector >= max_sec) return false;
         const uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+        if (!base) return false;
         const uint8_t* src = base + static_cast<size_t>(part_sector) * 512;
         for (size_t i = 0; i < 512; ++i) out[i] = src[i];
         return true;
@@ -77,6 +78,7 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
         const uint32_t max_sec = g_tftp_disk ? (kTftpDiskBlocks * 2) : (kMemDiskBlocks * 2);
         if (part_sector >= max_sec) return false;
         uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+        if (!base) return false;
         uint8_t* dst = base + static_cast<size_t>(part_sector) * 512;
         for (size_t i = 0; i < 512; ++i) dst[i] = in[i];
         return true;
@@ -158,6 +160,7 @@ struct Ext2Fs {
             const uint32_t max_blk = (g_tftp_disk ? kTftpDiskBlocks : kMemDiskBlocks) * 1024u / block_size;
             if (blk >= max_blk) return false;
             uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+            if (!base) return false;
             uint8_t* mem = base + static_cast<size_t>(blk) * block_size;
             uint8_t* buf = reinterpret_cast<uint8_t*>(shm_buf) + off_bytes;
             if (is_write) {
@@ -1058,8 +1061,19 @@ struct Ext2Fs {
     }
 
     void format_mem_fallback() {
+        if (!g_mem_disk) {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+            const uintptr_t mva = 0x0000001000200000ULL;
+#else
+            const uintptr_t mva = 0x10200000U;
+#endif
+            abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, mva, kMemDiskBlocks * 1024u,
+                                         abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 314);
+            if (usr::ring_call(*ring, msq) != 0) return;
+            g_mem_disk = reinterpret_cast<uint8_t*>(mva);
+        }
         g_use_mem_disk = true;
-        for (size_t i = 0; i < sizeof(g_mem_disk); ++i) g_mem_disk[i] = 0;
+        for (size_t i = 0; i < kMemDiskBlocks * 1024u; ++i) g_mem_disk[i] = 0;
         // Build a valid 128-block (128 KiB, 1 KiB block size) ext2 rev 1 filesystem in g_mem_disk:
         // Block 1: superblock, Block 2: group desc, Block 3: block bitmap, Block 4: inode bitmap,
         // Blocks 5..8: inode table (32 inodes x 128B), Block 9: root dir, Block 10: /etc dir, Block 11: /etc/hello.txt

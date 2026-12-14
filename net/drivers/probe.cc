@@ -92,6 +92,8 @@ NicDev* probe_nic(abi::IoRing& ring) {
     const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
     if (pfd < 0) return nullptr;
     static char pbuf[4096];
+    pbuf[0] = 0;
+    pbuf[sizeof(pbuf) - 1] = 0;
     const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
     if (pn <= 0) return nullptr;

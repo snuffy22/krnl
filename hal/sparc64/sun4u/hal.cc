@@ -229,7 +229,7 @@ bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
         const size_t pg = static_cast<size_t>((va - kUserVirtBase) >> 13);
         const size_t off = static_cast<size_t>(va & 0x1FFFULL);
         const uint64_t tte = g_pt_tte[g_current_aspace][pg];
-        if ((tte & (1ULL << 63)) == 0) return false;
+        if ((tte & ((1ULL << 63) | (1ULL << 1))) != ((1ULL << 63) | (1ULL << 1))) return false; // V | W
         const uint64_t pa = tte & 0x000001FFFFFFE000ULL;
         size_t chunk = kPageSize - off;
         if (chunk > len - done) chunk = len - done;

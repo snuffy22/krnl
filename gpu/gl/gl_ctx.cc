@@ -1816,13 +1816,13 @@ GLenum glGetError() {
 const GLubyte* glGetString(GLenum name) {
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
-    if (name == GL_VERSION)    return reinterpret_cast<const GLubyte*>("2.0 krnl-gl");
+    if (name == GL_VERSION)    return reinterpret_cast<const GLubyte*>("1.5 krnl-gl");
     if (name == GL_EXTENSIONS) {
         return reinterpret_cast<const GLubyte*>(
             "GL_ARB_multitexture GL_ARB_texture_env_combine GL_ARB_texture_env_crossbar "
             "GL_ARB_texture_mirrored_repeat GL_EXT_blend_func_separate GL_EXT_secondary_color "
             "GL_ARB_vertex_buffer_object GL_ARB_occlusion_query "
-            "GL_EXT_framebuffer_object GL_ARB_shader_objects GL_ARB_fragment_shader");
+            "GL_EXT_framebuffer_object");
     }
     set_err(GL_INVALID_ENUM);
     return nullptr;

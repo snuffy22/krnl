@@ -73,6 +73,8 @@ size_t append_hex6(char* out, size_t pos, uint32_t rgb) {
 
 struct Window {
     bool     used = false;
+    uint32_t owner_pid = 0;
+    uint16_t owner_uid = 0;
     uint32_t x = 40, y = 40, w = 320, h = 200;
     uint32_t title_rgb = 0x2B4C7Eu;
     uint32_t bg_rgb = 0x10141Eu;
@@ -190,11 +192,21 @@ struct WmState {
         ++redraws;
     }
 
-    int32_t create_window(abi::IoRing& ring, const char* title, size_t tlen) {
+    bool can_control(uint32_t id, uint32_t client_pid, uint16_t client_uid) const {
+        if (id >= kMaxWins || !wins[id].used) return false;
+        if (client_uid == 0u) return true;
+        return wins[id].owner_pid != 0u && wins[id].owner_pid == client_pid &&
+               wins[id].owner_uid == client_uid;
+    }
+
+    int32_t create_window(abi::IoRing& ring, const char* title, size_t tlen,
+                          uint32_t owner_pid, uint16_t owner_uid) {
         for (size_t i = 0; i < kMaxWins; ++i) {
             if (!wins[i].used) {
                 wins[i] = Window{};
                 wins[i].used = true;
+                wins[i].owner_pid = owner_pid;
+                wins[i].owner_uid = owner_uid;
                 wins[i].x = 24u + static_cast<uint32_t>(i) * 44u;
                 wins[i].y = 36u + static_cast<uint32_t>(i) * 32u;
                 wins[i].w = (width > 360u) ? 320u : (width - 48u);
@@ -269,7 +281,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     // Create default terminal window and render initial desktop
-    wm.create_window(ring, "krnl-term", 9);
+    wm.create_window(ring, "krnl-term", 9, 0u, 0u);
 
     static constexpr char kWmPath[] = "/dev/wmctl";
     const int32_t ep_wm = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
@@ -332,32 +344,44 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             size_t len = msg.len;
             while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) --len;
             if (starts_with(buf, len, "new ")) {
-                wm.create_window(ring, buf + 4, len - 4);
+                wm.create_window(ring, buf + 4, len - 4, msg.client_id, msg.client_uid);
                 code = static_cast<int32_t>(msg.len);
             } else if (starts_with(buf, len, "move ")) {
                 size_t pos = 5;
                 const uint32_t id = parse_dec(buf, len, &pos);
                 const uint32_t x  = parse_dec(buf, len, &pos);
                 const uint32_t y  = parse_dec(buf, len, &pos);
-                if (id < kMaxWins && wm.wins[id].used) {
+                if (id >= kMaxWins || !wm.wins[id].used) {
+                    code = abi::kErrInval;
+                } else if (!wm.can_control(id, msg.client_id, msg.client_uid)) {
+                    code = abi::kErrPerm;
+                } else {
                     wm.wins[id].x = x;
                     wm.wins[id].y = y;
                     wm.composite(ring);
+                    code = static_cast<int32_t>(msg.len);
                 }
-                code = static_cast<int32_t>(msg.len);
             } else if (starts_with(buf, len, "focus ")) {
                 size_t pos = 6;
                 const uint32_t id = parse_dec(buf, len, &pos);
-                if (id < kMaxWins && wm.wins[id].used) {
+                if (id >= kMaxWins || !wm.wins[id].used) {
+                    code = abi::kErrInval;
+                } else if (!wm.can_control(id, msg.client_id, msg.client_uid)) {
+                    code = abi::kErrPerm;
+                } else {
                     wm.focused = static_cast<int32_t>(id);
                     wm.composite(ring);
+                    code = static_cast<int32_t>(msg.len);
                 }
-                code = static_cast<int32_t>(msg.len);
             } else if (starts_with(buf, len, "print ")) {
                 size_t pos = 6;
                 const uint32_t id = parse_dec(buf, len, &pos);
                 if (pos < len && buf[pos] == ' ') ++pos;
-                if (id < kMaxWins && wm.wins[id].used) {
+                if (id >= kMaxWins || !wm.wins[id].used) {
+                    code = abi::kErrInval;
+                } else if (!wm.can_control(id, msg.client_id, msg.client_uid)) {
+                    code = abi::kErrPerm;
+                } else {
                     Window& w = wm.wins[id];
                     for (size_t i = pos; i < len && w.text_len + 2 < sizeof(w.text); ++i) {
                         w.text[w.text_len++] = buf[i];
@@ -365,8 +389,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (w.text_len + 1 < sizeof(w.text)) w.text[w.text_len++] = '\n';
                     w.text[w.text_len] = '\0';
                     wm.composite(ring);
+                    code = static_cast<int32_t>(msg.len);
                 }
-                code = static_cast<int32_t>(msg.len);
             } else if (starts_with(buf, len, "cursor ")) {
                 size_t pos = 7;
                 wm.cur_x = static_cast<int32_t>(parse_dec(buf, len, &pos));

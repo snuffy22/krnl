@@ -50,6 +50,7 @@ struct NvmeDev {
     uint16_t  asq_tail = 0, acq_head = 0, acq_phase = 1;
     uint16_t  iosq_tail = 0, iocq_head = 0, iocq_phase = 1;
     uint16_t  next_cid = 1;
+    bool      irq_wait_broken = false;
 };
 
 NvmeDev g_nvme{};
@@ -164,15 +165,17 @@ bool nvme_fill_sqe(NvmeDev* d, uint16_t slot, bool is_write, uint64_t sector, ui
 bool nvme_wait_cqe(NvmeDev* d, abi::IoRing& ring, uint16_t* status_out) {
     auto* iocq = reinterpret_cast<volatile NvmeCqe*>(d->iocq_va);
 
-    // Fast path: check CQE phase bit immediately (avoids syscall on low-latency NVMe/QEMU).
-    blk_mb();
-    uint16_t st = abi::le16_to_cpu(iocq[d->iocq_head].status);
-    if ((st & 1u) == d->iocq_phase) {
-        *status_out = st;
-        return true;
+    // Fast path: brief 64-iteration poll before blocking on IRQ.
+    for (uint32_t spin = 0; spin < 64u; ++spin) {
+        blk_mb();
+        const uint16_t st = abi::le16_to_cpu(iocq[d->iocq_head].status);
+        if ((st & 1u) == d->iocq_phase) {
+            *status_out = st;
+            return true;
+        }
     }
 
-    if (d->base.irq_id != 0) {
+    if (d->base.irq_id != 0 && !d->irq_wait_broken) {
         // Bounded IRQ-driven wait: up to 200 waits of 20 ms (~4 s total).
         bool irq_err = false;
         for (uint32_t tries = 0; tries < 200u; ++tries) {
@@ -182,8 +185,11 @@ bool nvme_wait_cqe(NvmeDev* d, abi::IoRing& ring, uint16_t* status_out) {
                 ++d->base.irq_wakeups;
             }
             blk_mb();
-            st = abi::le16_to_cpu(iocq[d->iocq_head].status);
+            const uint16_t st = abi::le16_to_cpu(iocq[d->iocq_head].status);
             if ((st & 1u) == d->iocq_phase) {
+                if (r == 0) {
+                    d->irq_wait_broken = true;
+                }
                 *status_out = st;
                 return true;
             }
@@ -198,7 +204,7 @@ bool nvme_wait_cqe(NvmeDev* d, abi::IoRing& ring, uint16_t* status_out) {
     // Fallback bounded polling when no IRQ is claimed or kIrqWait is unavailable.
     for (uint32_t spin = 0; spin < 2000000u; ++spin) {
         blk_mb();
-        st = abi::le16_to_cpu(iocq[d->iocq_head].status);
+        const uint16_t st = abi::le16_to_cpu(iocq[d->iocq_head].status);
         if ((st & 1u) == d->iocq_phase) {
             *status_out = st;
             return true;
@@ -208,6 +214,102 @@ bool nvme_wait_cqe(NvmeDev* d, abi::IoRing& ring, uint16_t* status_out) {
         }
     }
     return false;
+}
+
+bool nvme_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
+                       const SgSeg* segs, size_t seg_count) {
+    auto* d = reinterpret_cast<NvmeDev*>(self);
+    if (!segs || seg_count == 0 || seg_count > 16u) return false;
+
+    uint32_t total = 0;
+    for (size_t i = 0; i < seg_count; ++i) {
+        if (segs[i].phys_addr == 0 || segs[i].byte_len == 0) return false;
+        if (segs[i].byte_len > kMaxDmaBytes - total) return false;
+        if (i > 0 && (segs[i].phys_addr & 0xFFFu) != 0) return false;
+        if (i + 1u < seg_count && ((segs[i].phys_addr + segs[i].byte_len) & 0xFFFu) != 0) return false;
+        total += segs[i].byte_len;
+    }
+    if (total == 0 || (total & 511u) != 0 || total > kMaxDmaBytes) return false;
+
+    uint64_t page_addrs[17];
+    size_t npages = 0;
+    for (size_t i = 0; i < seg_count; ++i) {
+        uint64_t addr = segs[i].phys_addr;
+        uint32_t rem = segs[i].byte_len;
+        if (i == 0) {
+            if (npages >= 17u) return false;
+            page_addrs[npages++] = addr;
+            const uint32_t first_chunk = 4096u - static_cast<uint32_t>(addr & 0xFFFu);
+            if (rem <= first_chunk) {
+                rem = 0;
+            } else {
+                rem -= first_chunk;
+                addr = (addr & ~0xFFFULL) + 4096ULL;
+            }
+        }
+        while (rem > 0) {
+            if (npages >= 17u) return false;
+            page_addrs[npages++] = addr;
+            if (rem <= 4096u) {
+                rem = 0;
+            } else {
+                rem -= 4096u;
+                addr += 4096ULL;
+            }
+        }
+    }
+    if (npages == 0 || (npages > 2u && (npages - 1u) > kPrpEntriesPerSlot)) {
+        return false;
+    }
+
+    const uint16_t slot = d->iosq_tail;
+    uint64_t prp2 = 0;
+    if (npages == 2u) {
+        prp2 = page_addrs[1];
+    } else if (npages > 2u) {
+        const uintptr_t slice_off = static_cast<uintptr_t>(slot) * kPrpSlotStride;
+        auto* prp_list = reinterpret_cast<volatile uint64_t*>(d->prp_va + slice_off);
+        for (size_t p = 0; p < npages - 1u; ++p) {
+            prp_list[p] = abi::cpu_to_le64(page_addrs[p + 1u]);
+        }
+        prp2 = d->prp_pa + static_cast<uint64_t>(slice_off);
+    }
+
+    const uint32_t nsecs = total >> 9;
+    const uint16_t cid = d->next_cid++;
+    NvmeSqe sqe{};
+    sqe.cdw0  = (is_write ? 0x01u : 0x02u) | (static_cast<uint32_t>(cid) << 16);
+    sqe.nsid  = 1u;
+    sqe.prp1  = page_addrs[0];
+    sqe.prp2  = prp2;
+    sqe.cdw10 = static_cast<uint32_t>(sector & 0xFFFFFFFFu);
+    sqe.cdw11 = static_cast<uint32_t>(sector >> 32);
+    sqe.cdw12 = nsecs - 1u;
+
+    auto* iosq = reinterpret_cast<volatile NvmeSqe*>(d->iosq_va);
+    auto* dst = reinterpret_cast<volatile uint32_t*>(&iosq[slot]);
+    dst[0]  = abi::cpu_to_le32(sqe.cdw0);
+    dst[1]  = abi::cpu_to_le32(sqe.nsid);
+    dst[2]  = 0; dst[3] = 0; dst[4] = 0; dst[5] = 0;
+    dst[6]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp1 & 0xFFFFFFFFu));
+    dst[7]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp1 >> 32));
+    dst[8]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp2 & 0xFFFFFFFFu));
+    dst[9]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp2 >> 32));
+    dst[10] = abi::cpu_to_le32(sqe.cdw10);
+    dst[11] = abi::cpu_to_le32(sqe.cdw11);
+    dst[12] = abi::cpu_to_le32(sqe.cdw12);
+    dst[13] = 0; dst[14] = 0; dst[15] = 0;
+
+    d->iosq_tail = static_cast<uint16_t>((d->iosq_tail + 1u) % kQDepth);
+    blk_mb();
+    nv_w32(d->mmio, 0x1000u + 2u * d->dstrd_bytes, d->iosq_tail); // I/O SQ #1 Tail Doorbell
+
+    uint16_t st = 0;
+    if (!nvme_wait_cqe(d, ring, &st)) return false;
+    d->iocq_head = static_cast<uint16_t>((d->iocq_head + 1u) % kQDepth);
+    if (d->iocq_head == 0) d->iocq_phase ^= 1u;
+    nv_w32(d->mmio, 0x1000u + 3u * d->dstrd_bytes, d->iocq_head); // I/O CQ #1 Head Doorbell
+    return ((st >> 1) & 0x7FFu) == 0;
 }
 
 bool nvme_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
@@ -365,6 +467,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.read_sector = nvme_read_sector;
     d.base.write_sector = nvme_write_sector;
     d.base.io_direct_batch = nvme_io_direct_batch;
+    d.base.io_direct_sg = nvme_io_direct_sg;
     return &d.base;
 }
 

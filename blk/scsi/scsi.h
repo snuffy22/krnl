@@ -33,6 +33,7 @@ struct ScsiHba {
     const char* name = "scsi-hba";
     uint8_t     max_targets = 8u;
     uint8_t     host_id = 7u;
+    uint32_t    max_dma_bytes = 4096u;
 
     // Execute a single SCSI CDB on (target, lun).
     // Returns true if command completed with SCSI status GOOD (0x00).
@@ -40,6 +41,12 @@ struct ScsiHba {
                      const uint8_t* cdb, uint8_t cdb_len,
                      ScsiDir dir, void* buf, uint32_t buf_len,
                      uint8_t* out_status) = nullptr;
+
+    // Optional zero-copy scatter-gather CDB execution using physical DMA segments.
+    bool (*exec_cdb_sg)(ScsiHba* self, abi::IoRing& ring, uint8_t target, uint8_t lun,
+                        const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir,
+                        const SgSeg* segs, size_t seg_count,
+                        uint8_t* scsi_status) = nullptr;
 };
 
 // Shared SCSI disk attachment: scans targets 0..max_targets-1 (skipping host_id)

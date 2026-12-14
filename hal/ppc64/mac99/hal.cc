@@ -276,7 +276,9 @@ bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
         const uint64_t va = dst_va + done;
         const size_t off = static_cast<size_t>(va & 0xFFFULL);
         hal::PhysAddr pa = 0;
-        if (!aspace_query_page(g_current_aspace, va & ~0xFFFULL, &pa, nullptr) || pa == 0) return false;
+        uint32_t flags = 0;
+        if (!aspace_query_page(g_current_aspace, va & ~0xFFFULL, &pa, &flags) || pa == 0) return false;
+        if ((flags & hal::kMapWrite) == 0) return false;
         size_t chunk = 4096u - off;
         if (chunk > len - done) chunk = len - done;
         auto* dst = reinterpret_cast<uint8_t*>(pa + off);

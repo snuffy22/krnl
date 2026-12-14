@@ -52,6 +52,11 @@ struct PciDevInfo {
     uint64_t mmio_va;
     uint64_t mmio2_va;
     VirtioPciCaps virtio;
+    uint64_t fb_boot_off;    // Firmware framebuffer offset in the mapped display aperture (~0 = none)
+    uint32_t fb_boot_width;
+    uint32_t fb_boot_height;
+    uint32_t fb_boot_pitch;
+    uint32_t fb_boot_bpp;
 };
 
 constexpr uint32_t pci_encode_bdf(uint8_t bus, uint8_t slot, uint8_t func) {
@@ -90,6 +95,7 @@ constexpr uint16_t kPciVendApple    = 0x106Bu;
 constexpr uint16_t kPciVend3Com     = 0x10B7u;
 constexpr uint16_t kPciVendVia      = 0x1106u;
 constexpr uint16_t kPciVendAti      = 0x1002u;
+constexpr uint16_t kPciVendNvidia   = 0x10DEu;
 constexpr uint16_t kPciVendAmd      = 0x1022u;
 constexpr uint16_t kPciVendAli      = 0x10B9u;
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
@@ -209,6 +215,9 @@ constexpr uint16_t kPciDevAmdPolaris11     = 0x67FFu; // AMD Radeon RX 460/560 (
 constexpr uint16_t kPciDevAmdPolaris12     = 0x699Fu; // AMD Radeon RX 550 (VI Polaris 12)
 constexpr uint16_t kPciDevAmdCarrizo       = 0x9874u; // AMD Radeon R7 (VI Carrizo)
 constexpr uint16_t kPciDevAmdStoney        = 0x98E4u; // AMD Radeon R4/R5 (VI Stoney)
+
+// NVIDIA GF100 (chipset 0xC0: GTX 465/470/480, Quadro/Tesla 4000-6000); the driver verifies PMC_BOOT_0.
+inline constexpr bool pci_is_nv_gf100(uint16_t did) { return did >= 0x06C0u && did <= 0x06DFu; }
 
 inline constexpr bool pci_is_amd_gcn_si(uint16_t did) {
     return (did >= 0x6780u && did <= 0x679Fu) || // Tahiti

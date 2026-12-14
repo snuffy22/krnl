@@ -32,6 +32,8 @@ constexpr uint32_t kDrmCap3dAccel    = 1u << 4; // 3D command stream (VirGL/Matr
 constexpr uint32_t kDrmCapDualTex    = 1u << 5; // Single-pass dual-TMU multitexture (Matrox G400/G450/G550)
 constexpr uint32_t kDrmCapWarp1      = 1u << 6; // Float-native single-TMU WARP (Matrox G200/G400/G450/G550)
 constexpr uint32_t kDrmCapTex16      = 1u << 7; // Hardware 16-bit textures (RGB565/ARGB4444/ARGB1555) + mipmaps
+constexpr uint32_t kDrmCapPipe       = 1u << 9;  // Programmable pipeline commands (0x0200+), software fallback included
+constexpr uint32_t kDrmCapPipeHw     = 1u << 10; // Programmable pipeline executed by the GPU
 constexpr uint32_t kDrmCapStencil    = 1u << 8; // Hardware 24-bit Z + 8-bit stencil (Matrox G400/G450/G550)
 
 // GEM allocation flags (DrmReq::flags for kGemCreate)
@@ -43,6 +45,8 @@ constexpr uint32_t kGemFlagFmtRgb565   = 1u << 4; // 16-bit RGB565 texture
 constexpr uint32_t kGemFlagFmtArgb4444 = 1u << 5; // 16-bit ARGB4444 texture
 constexpr uint32_t kGemFlagFmtArgb1555 = 1u << 6; // 16-bit ARGB1555 texture
 constexpr uint32_t kGemFlagMipmap      = 1u << 7; // Allocate mipmap chain storage (levels 1..4)
+constexpr uint32_t kGemFlagBuffer      = 1u << 9;  // Linear GPU buffer of `width` bytes (vertex/index/constant data)
+constexpr uint32_t kGemFlagTexture     = 1u << 10; // Typed texture/render target: width, height, fmt/levels/depth in DrmReq
 constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-bit stencil BO
 
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
@@ -104,7 +108,11 @@ struct alignas(8) DrmReq {
     uint32_t cs_bytes;   // Byte length of command stream payload following DrmReq
     uint32_t cs_shm_id;  // Optional SHM id for large command stream (0 = inline after DrmReq)
     uint32_t cs_shm_off; // Offset inside cs_shm_id
-    uint32_t reserved[5];
+    uint32_t fmt;        // kGemFlagTexture: PipeFmt
+    uint32_t levels;     // kGemFlagTexture: mip levels (0 = 1)
+    uint32_t depth;      // kGemFlagTexture: depth or array layers (0 = 1); 6 * n for cube maps
+    uint32_t target;     // kGemFlagTexture: PipeTexTarget
+    uint32_t reserved[1];
 };
 static_assert(sizeof(DrmReq) == 64, "DrmReq must be 64 bytes");
 
@@ -158,7 +166,108 @@ enum class GpuCmdOp : uint16_t {
     kTexUploadLevel     = 0x0111, // [hdr, tex_h, level, x, y, w, h, packed_argb8888...] (7 + w*h words)
     k3dSetStencil       = 0x0112, // [hdr, func, ref, mask, writemask, sfail, zfail, zpass] (8 words)
     k3dClearDepthStencil= 0x0113, // [hdr, zbuf_h, z24_s8, clear_mask (1=Z, 2=S, 3=both)] (4 words)
+    // Programmable pipeline (0x0200+, kDrmCapPipe). Handles are GEM handles; shader ids are per client.
+    // Floats are IEEE-754 single precision; state persists per client until changed.
+    kPipeShaderCreate   = 0x0200, // [hdr, id, nbytes, gpu::shader wire module...]
+    kPipeShaderDestroy  = 0x0201, // [hdr, id]
+    kPipeBindShaders    = 0x0202, // [hdr, vs_id, fs_id]
+    kPipeSetTargets     = 0x0203, // [hdr, ncolor (0..8), zs_handle (kPipeNone), zs_level, zs_layer,
+                                  //  (color_handle, level, layer) * ncolor]; layer = array layer, cube face or 3D slice
+    kPipeSetViewport    = 0x0204, // [hdr, x, y, w, h (f32, h < 0 flips), znear, zfar (f32)]
+    kPipeSetScissor     = 0x0205, // [hdr, enable, x, y, w, h]
+    kPipeSetBlend       = 0x0206, // [hdr, rt, enable, src_rgb, dst_rgb, eq_rgb, src_a, dst_a, eq_a, color_mask]
+    kPipeSetBlendColor  = 0x0207, // [hdr, r, g, b, a (f32)]
+    kPipeSetDepthStencil= 0x0208, // [hdr, flags (kPipeDs*), zfunc, front PipeStencil (7), back PipeStencil (7)]
+    kPipeSetRaster      = 0x0209, // [hdr, flags (kPipeRs*), cull, poly_front, poly_back, offset_factor, offset_units,
+                                  //  offset_clamp, point_size, line_width (f32), clip_mask]
+    kPipeSetVertexBuffer= 0x020A, // [hdr, slot, handle (kPipeNone), offset, stride, divisor (0 = per vertex)]
+    kPipeSetVertexAttribs=0x020B, // [hdr, count, PipeAttrib * count] (replaces all attribute bindings)
+    kPipeSetAttribValue = 0x020C, // [hdr, location, 4 x 32-bit] (current value of an unbound attribute)
+    kPipeSetIndexBuffer = 0x020D, // [hdr, handle (kPipeNone), offset, index_bytes (1, 2, 4), restart_en, restart_index]
+    kPipeSetConstants   = 0x020E, // [hdr, stage, binding, nbytes, data...] (inline, replaces the binding)
+    kPipeBindConstBuffer= 0x020F, // [hdr, stage, binding, handle (kPipeNone), offset, size]
+    kPipeSetTexture     = 0x0210, // [hdr, stage, unit, handle (kPipeNone), target, swizzle (4 x u8), base_level, max_level]
+    kPipeSetSampler     = 0x0211, // [hdr, stage, unit, wrap_s, wrap_t, wrap_r, min, mag, mip, lod_bias, min_lod, max_lod (f32),
+                                  //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32)]
+    kPipeDraw           = 0x0212, // [hdr, prim, first, count, instances, base_instance]
+    kPipeDrawIndexed    = 0x0213, // [hdr, prim, first_index, count, base_vertex (i32), instances, base_instance]
+    kPipeClear          = 0x0214, // [hdr, mask (kPipeClear*), r, g, b, a, depth (f32), stencil]
+    kBufWrite           = 0x0215, // [hdr, handle, offset, nbytes, data...]
+    kTexWrite           = 0x0216, // [hdr, handle, level, layer, x, y, w, h, data... (texture format, packed rows)]
+    kPipeCopyBuffer     = 0x0217, // [hdr, dst_handle, dst_off, src_handle, src_off, nbytes]
+    kPipeBlit           = 0x0218, // [hdr, dst_handle, dst_level, dst_layer, dx, dy, dw, dh, src_handle, src_level,
+                                  //  src_layer, sx, sy, sw, sh, filter (PipeFilter)] color surfaces, scaled + converted
 };
+
+constexpr uint32_t kPipeNone = 0xffffffffu;
+
+// Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).
+enum class PipeFmt : uint32_t {
+    kNone = 0,
+    kB8G8R8A8Unorm, kR8G8B8A8Unorm, kB5G6R5Unorm, kB4G4R4A4Unorm, kB5G5R5A1Unorm, kR8Unorm, kR8G8Unorm,
+    kR16G16B16A16Float, kR32G32B32A32Float, kR32Float, kR16Float, kR10G10B10A2Unorm,
+    kZ16Unorm, kZ24UnormS8Uint, kZ32Float,
+    kBc1Unorm, kBc2Unorm, kBc3Unorm, // DXT1/3/5
+    // Additional vertex formats
+    kR32G32Float, kR32G32B32Float, kR16G16Float,
+    kR8G8B8A8Snorm, kR8G8B8A8Uint, kR8G8B8A8Sint, kR16G16Unorm, kR16G16Snorm, kR16G16B16A16Unorm,
+    kR16G16B16A16Snorm, kR16G16Sint, kR16G16B16A16Sint, kR32Uint, kR32G32Uint, kR32G32B32Uint,
+    kR32G32B32A32Uint, kR32Sint, kR32G32Sint, kR32G32B32Sint, kR32G32B32A32Sint, kR8G8B8A8Uscaled,
+    kR16G16Sscaled, kR16G16B16A16Sscaled,
+    kCount
+};
+
+enum class PipePrim : uint32_t { kPoints, kLines, kLineLoop, kLineStrip, kTriangles, kTriangleStrip, kTriangleFan };
+enum class PipeCompare : uint32_t { kNever, kLess, kEqual, kLessEqual, kGreater, kNotEqual, kGreaterEqual, kAlways };
+enum class PipeStencilOp : uint32_t { kKeep, kZero, kReplace, kIncrSat, kDecrSat, kInvert, kIncrWrap, kDecrWrap };
+enum class PipeBlendFactor : uint32_t {
+    kZero, kOne, kSrcColor, kOneMinusSrcColor, kDstColor, kOneMinusDstColor, kSrcAlpha, kOneMinusSrcAlpha,
+    kDstAlpha, kOneMinusDstAlpha, kConstColor, kOneMinusConstColor, kConstAlpha, kOneMinusConstAlpha, kSrcAlphaSaturate,
+};
+enum class PipeBlendEq : uint32_t { kAdd, kSubtract, kReverseSubtract, kMin, kMax };
+enum class PipeCull : uint32_t { kNone, kFront, kBack, kFrontAndBack };
+enum class PipePolyMode : uint32_t { kFill, kLine, kPoint };
+enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge };
+enum class PipeFilter : uint32_t { kNearest, kLinear };
+enum class PipeMipFilter : uint32_t { kNone, kNearest, kLinear };
+enum class PipeTexTarget : uint32_t { k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect };
+
+// PipeTexture swizzle selectors
+constexpr uint8_t kPipeSwzR = 0, kPipeSwzG = 1, kPipeSwzB = 2, kPipeSwzA = 3, kPipeSwz0 = 4, kPipeSwz1 = 5;
+
+constexpr uint32_t kPipeDsDepthTest  = 1u << 0;
+constexpr uint32_t kPipeDsDepthWrite = 1u << 1;
+constexpr uint32_t kPipeDsStencil    = 1u << 2;
+
+// Front facing when area = -1/2 * sum(x_i * y_(i+1) - x_(i+1) * y_i) over framebuffer coordinates (y down) is
+// positive with kPipeRsFrontCcw set, or negative without (Vulkan's definition: visually counter-clockwise).
+constexpr uint32_t kPipeRsFrontCcw      = 1u << 0;
+constexpr uint32_t kPipeRsOffsetFill    = 1u << 1;
+constexpr uint32_t kPipeRsOffsetLine    = 1u << 2;
+constexpr uint32_t kPipeRsOffsetPoint   = 1u << 3;
+constexpr uint32_t kPipeRsProgPointSize = 1u << 4; // point size from the vertex shader
+constexpr uint32_t kPipeRsPointSprite   = 1u << 5;
+constexpr uint32_t kPipeRsFlatFirst     = 1u << 6; // provoking vertex is the first (Vulkan) instead of the last (GL)
+constexpr uint32_t kPipeRsClipHalfZ     = 1u << 7; // clip-space z in [0, w] (Vulkan) instead of [-w, w] (GL)
+constexpr uint32_t kPipeRsDepthClamp    = 1u << 8;
+constexpr uint32_t kPipeRsFragCoordLowerLeft = 1u << 9; // FragCoord.y counted from the bottom (GL window origin)
+constexpr uint32_t kPipeRsLineSmooth    = 1u << 10;
+constexpr uint32_t kPipeRsPointSpriteLowerLeft = 1u << 11; // PointCoord.t origin at the bottom
+
+constexpr uint32_t kPipeClearColor   = 1u << 0;
+constexpr uint32_t kPipeClearDepth   = 1u << 1;
+constexpr uint32_t kPipeClearStencil = 1u << 2;
+constexpr uint32_t kPipeClearNoMasks = 1u << 8; // ignore write masks (Vulkan); scissor still applies
+
+struct PipeStencil {
+    uint32_t func, fail, zfail, zpass, ref, mask, writemask;
+};
+static_assert(sizeof(PipeStencil) == 28);
+
+struct PipeAttrib {
+    uint32_t location, slot, fmt, offset;
+};
+static_assert(sizeof(PipeAttrib) == 16);
 
 struct alignas(4) GpuVertex3d {
     int32_t  x;

@@ -267,14 +267,6 @@ uintptr_t vgpu_dma_va_base() {
 #endif
 }
 
-uintptr_t vgpu_dummy_fb_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x00000010001C0000ULL;
-#else
-    return 0x101C0000U;
-#endif
-}
-
 uintptr_t vgpu_cursor_dma_va() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x00000010001A0000ULL;
@@ -326,8 +318,22 @@ constexpr uint32_t kOffResp  = 0x0400u;
 constexpr uint32_t kOffCmd   = 0x0800u;
 constexpr uint32_t kMaxCmdBytes = 0x3800u; // 14 KiB
 
+bool vgpu_drain_ctrlq(VirtioGpuDev* d) {
+    if (d->last_used_idx == d->avail_idx) return true;
+    auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffUsed + 2u);
+    for (uint32_t spin = 0; spin < 40000000u; ++spin) {
+        mb();
+        if (abi::le16_to_cpu(*used_idx_ptr) == d->avail_idx) {
+            d->last_used_idx = d->avail_idx;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool vgpu_send_cmd(VirtioGpuDev* d, const void* req, uint32_t req_len, void* resp, uint32_t resp_len) {
     if (req_len > kMaxCmdBytes || resp_len > 0x400u) return false;
+    if (!vgpu_drain_ctrlq(d)) return false;
     auto* cmd_dst = reinterpret_cast<uint8_t*>(d->dma_va + kOffCmd);
     const auto* req_src = reinterpret_cast<const uint8_t*>(req);
     for (uint32_t i = 0; i < req_len; ++i) cmd_dst[i] = req_src[i];
@@ -358,8 +364,8 @@ bool vgpu_send_cmd(VirtioGpuDev* d, const void* req, uint32_t req_len, void* res
 
     for (uint32_t spin = 0; spin < 40000000u; ++spin) {
         mb();
-        if (abi::le16_to_cpu(*used_idx_ptr) != d->last_used_idx) {
-            ++d->last_used_idx;
+        if (abi::le16_to_cpu(*used_idx_ptr) == d->avail_idx) {
+            d->last_used_idx = d->avail_idx;
             if (resp && resp_len > 0) {
                 auto* out = reinterpret_cast<uint8_t*>(resp);
                 for (uint32_t i = 0; i < resp_len; ++i) out[i] = resp_dst[i];
@@ -375,6 +381,10 @@ bool vgpu_submit_cb(VirtioGpuDev* d) {
     const uint32_t payload_bytes = d->cb_len * 4u;
     const uint32_t total_bytes = static_cast<uint32_t>(sizeof(VgpuCmdSubmit3d)) + payload_bytes;
     if (total_bytes > kMaxCmdBytes) {
+        d->cb_len = 0;
+        return false;
+    }
+    if (!vgpu_drain_ctrlq(d)) {
         d->cb_len = 0;
         return false;
     }
@@ -416,8 +426,8 @@ bool vgpu_submit_cb(VirtioGpuDev* d) {
 
     for (uint32_t spin = 0; spin < 40000000u; ++spin) {
         mb();
-        if (abi::le16_to_cpu(*used_idx_ptr) != d->last_used_idx) {
-            ++d->last_used_idx;
+        if (abi::le16_to_cpu(*used_idx_ptr) == d->avail_idx) {
+            d->last_used_idx = d->avail_idx;
             const auto* rh = reinterpret_cast<const VgpuCtrlHdr*>(resp_dst);
             return abi::le32_to_cpu(rh->type) == kVgpuRespOkNoData;
         }
@@ -1323,11 +1333,25 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    // Map a single 4 KiB dummy page for FbDev::pixels (all rendering is host-side VirGL).
-    const uintptr_t dummy_va = vgpu_dummy_fb_va();
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, dummy_va, 4096u,
-                                           abi::kProtRead | abi::kProtWrite, 131)) != 0) {
-        return nullptr;
+    // Lazy-map a real backing buffer matching vram_bytes so software fallbacks cannot fault.
+    const size_t fb_bytes = static_cast<size_t>(w) * 4u * h;
+    constexpr size_t kVgpuVramTarget = (sizeof(uintptr_t) == 8) ? (64u * 1024u * 1024u) : (16u * 1024u * 1024u);
+    size_t backing_bytes = (fb_bytes + 4095u) & ~size_t(4095u);
+    if (backing_bytes < kVgpuVramTarget) backing_bytes = kVgpuVramTarget;
+    uint64_t backing_va = 0;
+    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(backing_bytes),
+                                abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 131);
+    mp.aux[0] = reinterpret_cast<uintptr_t>(&backing_va);
+    if (usr::ring_call(ring, mp) != 0 || backing_va == 0) {
+        backing_bytes = (fb_bytes + 4095u) & ~size_t(4095u);
+        if (backing_bytes < 4096u) backing_bytes = 4096u;
+        backing_va = 0;
+        abi::Sqe mp2 = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(backing_bytes),
+                                     abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 131);
+        mp2.aux[0] = reinterpret_cast<uintptr_t>(&backing_va);
+        if (usr::ring_call(ring, mp2) != 0 || backing_va == 0) {
+            return nullptr;
+        }
     }
 
     d.base.name               = "virtio-virgl";
@@ -1339,9 +1363,9 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.height             = h;
     d.base.bpp                = 32u;
     d.base.pitch              = w * 4u;
-    d.base.pixels             = reinterpret_cast<volatile uint32_t*>(dummy_va);
-    d.base.fb_bytes           = static_cast<size_t>(d.base.pitch) * h;
-    d.base.vram_bytes         = 64u * 1024u * 1024u;
+    d.base.pixels             = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(backing_va));
+    d.base.fb_bytes           = fb_bytes;
+    d.base.vram_bytes         = backing_bytes;
     d.base.hw_fill_rect       = vgpu_hw_fill_rect;
     d.base.hw_clear_z16       = vgpu_hw_clear_z16;
     d.base.hw_upload_tex      = vgpu_hw_upload_tex;

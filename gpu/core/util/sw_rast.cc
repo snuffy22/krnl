@@ -8,10 +8,59 @@
 namespace gpu::core::util {
 namespace {
 
+// Screen coordinates and depth are clamped so int32 span arithmetic cannot overflow or trap.
+constexpr int32_t kCoordLimit = 16384;
+inline int32_t clamp_coord(int32_t v) { return v < -kCoordLimit ? -kCoordLimit : (v >= kCoordLimit ? kCoordLimit - 1 : v); }
+inline int32_t clamp_z16(int32_t z) { return z < 0 ? 0 : (z > 65535 ? 65535 : z); }
+
+// trunc(a * b / den) for |a| <= 65535, 0 <= b <= 32767, 0 < den <= 32768, using only 32-bit division.
+// Avoids both int32 multiplication overflow and 64-bit __divdi3 on 32-bit targets.
+inline int32_t mul_div_i32(int32_t a, int32_t b, int32_t den) {
+    const int32_t q = a / den;
+    const int32_t r = a % den;
+    return static_cast<int32_t>(static_cast<int64_t>(q) * b + (r * b) / den);
+}
+
+// trunc(d * 65536 / den) for |d| <= 65535, 0 < den < 32768, using only 32-bit division.
+inline int64_t fx16_div(int32_t d, int32_t den) {
+    return static_cast<int64_t>(d / den) * 65536 + ((d % den) * 65536) / den;
+}
+
 inline uint32_t clamp_c255(float f) {
-    if (f <= 0.0f) return 0u;
+    if (!(f > 0.0f)) return 0u;
     if (f >= 255.0f) return 255u;
     return static_cast<uint32_t>(f);
+}
+
+inline uint16_t clamp_z16_f(float z) {
+    if (!(z > 0.0f)) return 0u;
+    if (z >= 65535.0f) return 65535u;
+    return static_cast<uint16_t>(z);
+}
+
+inline bool clamp_clip_rect(const SwSurface& dst, const SwRasterState& rs,
+                            int32_t& clip_x0, int32_t& clip_y0,
+                            int32_t& clip_x1, int32_t& clip_y1) {
+    uint64_t x0 = 0u, y0 = 0u;
+    uint64_t x1 = dst.width, y1 = dst.height;
+    if (x1 > static_cast<uint64_t>(kCoordLimit)) x1 = static_cast<uint64_t>(kCoordLimit);
+    if (y1 > static_cast<uint64_t>(kCoordLimit)) y1 = static_cast<uint64_t>(kCoordLimit);
+    if (rs.scissor_en) {
+        const uint64_t sx0 = rs.sx;
+        const uint64_t sy0 = rs.sy;
+        const uint64_t sx1 = static_cast<uint64_t>(rs.sx) + static_cast<uint64_t>(rs.sw);
+        const uint64_t sy1 = static_cast<uint64_t>(rs.sy) + static_cast<uint64_t>(rs.sh);
+        if (sx0 > x0) x0 = sx0;
+        if (sy0 > y0) y0 = sy0;
+        if (sx1 < x1) x1 = sx1;
+        if (sy1 < y1) y1 = sy1;
+    }
+    if (x0 >= x1 || y0 >= y1) return false;
+    clip_x0 = static_cast<int32_t>(x0);
+    clip_y0 = static_cast<int32_t>(y0);
+    clip_x1 = static_cast<int32_t>(x1);
+    clip_y1 = static_cast<int32_t>(y1);
+    return true;
 }
 
 // Modulate 0x00RRGGBB texel by 0..255 diffuse (dr, dg, db), packing R&B in one multiply
@@ -105,7 +154,7 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
     if (!dst.pixels) return;
     struct Vtx { int32_t x, y, z, r, g, b; };
     auto make_v = [](int32_t x, int32_t y, int32_t z, uint32_t rgb) -> Vtx {
-        return Vtx{x, y, z,
+        return Vtx{clamp_coord(x), clamp_coord(y), clamp_z16(z),
                    static_cast<int32_t>((rgb >> 16) & 0xFFu),
                    static_cast<int32_t>((rgb >> 8) & 0xFFu),
                    static_cast<int32_t>(rgb & 0xFFu)};
@@ -119,41 +168,34 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
     if (p2.y == p0.y) return;
 
     const bool use_z = (zbuf && zbuf->depth && zbuf->width >= dst.width && zbuf->height >= dst.height);
-    int32_t clip_x0 = 0, clip_y0 = 0;
-    int32_t clip_x1 = static_cast<int32_t>(dst.width), clip_y1 = static_cast<int32_t>(dst.height);
-    if (rs.scissor_en) {
-        if (static_cast<int32_t>(rs.sx) > clip_x0) clip_x0 = static_cast<int32_t>(rs.sx);
-        if (static_cast<int32_t>(rs.sy) > clip_y0) clip_y0 = static_cast<int32_t>(rs.sy);
-        if (static_cast<int32_t>(rs.sx + rs.sw) < clip_x1) clip_x1 = static_cast<int32_t>(rs.sx + rs.sw);
-        if (static_cast<int32_t>(rs.sy + rs.sh) < clip_y1) clip_y1 = static_cast<int32_t>(rs.sy + rs.sh);
-        if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1) return;
-    }
+    int32_t clip_x0 = 0, clip_y0 = 0, clip_x1 = 0, clip_y1 = 0;
+    if (!clamp_clip_rect(dst, rs, clip_x0, clip_y0, clip_x1, clip_y1)) return;
     const int32_t y_start = (p0.y < clip_y0) ? clip_y0 : p0.y;
     const int32_t y_end   = (p2.y >= clip_y1) ? (clip_y1 - 1) : p2.y;
     const int32_t dy02 = p2.y - p0.y, dy01 = p1.y - p0.y, dy12 = p2.y - p1.y;
 
     for (int32_t y = y_start; y <= y_end; ++y) {
         const int32_t t02 = y - p0.y;
-        int32_t xA = p0.x + ((p2.x - p0.x) * t02) / dy02;
-        int32_t zA = p0.z + ((p2.z - p0.z) * t02) / dy02;
-        int32_t rA = p0.r + ((p2.r - p0.r) * t02) / dy02;
-        int32_t gA = p0.g + ((p2.g - p0.g) * t02) / dy02;
-        int32_t bA = p0.b + ((p2.b - p0.b) * t02) / dy02;
+        int32_t xA = p0.x + mul_div_i32(p2.x - p0.x, t02, dy02);
+        int32_t zA = p0.z + mul_div_i32(p2.z - p0.z, t02, dy02);
+        int32_t rA = p0.r + mul_div_i32(p2.r - p0.r, t02, dy02);
+        int32_t gA = p0.g + mul_div_i32(p2.g - p0.g, t02, dy02);
+        int32_t bA = p0.b + mul_div_i32(p2.b - p0.b, t02, dy02);
 
         int32_t xB = p1.x, zB = p1.z, rB = p1.r, gB = p1.g, bB = p1.b;
         if (y < p1.y && dy01 > 0) {
-            xB = p0.x + ((p1.x - p0.x) * t02) / dy01;
-            zB = p0.z + ((p1.z - p0.z) * t02) / dy01;
-            rB = p0.r + ((p1.r - p0.r) * t02) / dy01;
-            gB = p0.g + ((p1.g - p0.g) * t02) / dy01;
-            bB = p0.b + ((p1.b - p0.b) * t02) / dy01;
+            xB = p0.x + mul_div_i32(p1.x - p0.x, t02, dy01);
+            zB = p0.z + mul_div_i32(p1.z - p0.z, t02, dy01);
+            rB = p0.r + mul_div_i32(p1.r - p0.r, t02, dy01);
+            gB = p0.g + mul_div_i32(p1.g - p0.g, t02, dy01);
+            bB = p0.b + mul_div_i32(p1.b - p0.b, t02, dy01);
         } else if (dy12 > 0) {
             const int32_t t12 = y - p1.y;
-            xB = p1.x + ((p2.x - p1.x) * t12) / dy12;
-            zB = p1.z + ((p2.z - p1.z) * t12) / dy12;
-            rB = p1.r + ((p2.r - p1.r) * t12) / dy12;
-            gB = p1.g + ((p2.g - p1.g) * t12) / dy12;
-            bB = p1.b + ((p2.b - p1.b) * t12) / dy12;
+            xB = p1.x + mul_div_i32(p2.x - p1.x, t12, dy12);
+            zB = p1.z + mul_div_i32(p2.z - p1.z, t12, dy12);
+            rB = p1.r + mul_div_i32(p2.r - p1.r, t12, dy12);
+            gB = p1.g + mul_div_i32(p2.g - p1.g, t12, dy12);
+            bB = p1.b + mul_div_i32(p2.b - p1.b, t12, dy12);
         }
 
         if (xA > xB) {
@@ -170,19 +212,19 @@ void sw_draw_gouraud_tri(const SwSurface& dst, const SwDepthSurface* zbuf, bool 
         volatile uint16_t* zline = use_z ? (zbuf->depth + static_cast<uint32_t>(y) * zbuf->stride) : nullptr;
         const int32_t denom = (dx > 0) ? dx : 1;
         // Step in 16.16 fixed point (zero division in inner pixel loop!).
-        const int32_t dz = ((zB - zA) << 16) / denom;
-        const int32_t dr = ((rB - rA) << 16) / denom;
-        const int32_t dg = ((gB - gA) << 16) / denom;
-        const int32_t db = ((bB - bA) << 16) / denom;
-        const int32_t skip = xL - xA;
-        int32_t zc = (zA << 16) + dz * skip;
-        int32_t rc = (rA << 16) + dr * skip;
-        int32_t gc = (gA << 16) + dg * skip;
-        int32_t bc = (bA << 16) + db * skip;
+        const int64_t dz = fx16_div(zB - zA, denom);
+        const int64_t dr = fx16_div(rB - rA, denom);
+        const int64_t dg = fx16_div(gB - gA, denom);
+        const int64_t db = fx16_div(bB - bA, denom);
+        const int64_t skip = xL - xA;
+        int64_t zc = (static_cast<int64_t>(zA) << 16) + dz * skip;
+        int64_t rc = (static_cast<int64_t>(rA) << 16) + dr * skip;
+        int64_t gc = (static_cast<int64_t>(gA) << 16) + dg * skip;
+        int64_t bc = (static_cast<int64_t>(bA) << 16) + db * skip;
 
         for (int32_t x = xL; x < xR; ++x) {
             if (zline) {
-                const int32_t zi = zc >> 16;
+                const int64_t zi = zc >> 16;
                 const uint16_t zu = (zi <= 0) ? 0u : ((zi >= 65535) ? 65535u : static_cast<uint16_t>(zi));
                 const uint16_t zb = abi::le16_to_cpu(zline[x]);
                 if (rs.depth_leq ? (zu > zb) : (zu >= zb)) {
@@ -219,7 +261,7 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
     auto make_v = [](int32_t x, int32_t y, int32_t z16, uint32_t rgb, int32_t u16, int32_t v16, int32_t q16) -> Vtx {
         const float q = (q16 > 0) ? (static_cast<float>(q16) / 65536.0f) : 1.0f;
         return Vtx{
-            x, y, static_cast<float>(z16),
+            clamp_coord(x), clamp_coord(y), static_cast<float>(clamp_z16(z16)),
             static_cast<float>((rgb >> 16) & 0xFFu),
             static_cast<float>((rgb >> 8) & 0xFFu),
             static_cast<float>(rgb & 0xFFu),
@@ -250,15 +292,8 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
     const float ds_dx = grad_x(p0.s, p1.s, p2.s), dt_dx = grad_x(p0.t, p1.t, p2.t), dq_dx = grad_x(p0.q, p1.q, p2.q);
 
     const bool use_z = (zbuf && zbuf->depth && zbuf->width >= dst.width && zbuf->height >= dst.height);
-    int32_t clip_x0 = 0, clip_y0 = 0;
-    int32_t clip_x1 = static_cast<int32_t>(dst.width), clip_y1 = static_cast<int32_t>(dst.height);
-    if (rs.scissor_en) {
-        if (static_cast<int32_t>(rs.sx) > clip_x0) clip_x0 = static_cast<int32_t>(rs.sx);
-        if (static_cast<int32_t>(rs.sy) > clip_y0) clip_y0 = static_cast<int32_t>(rs.sy);
-        if (static_cast<int32_t>(rs.sx + rs.sw) < clip_x1) clip_x1 = static_cast<int32_t>(rs.sx + rs.sw);
-        if (static_cast<int32_t>(rs.sy + rs.sh) < clip_y1) clip_y1 = static_cast<int32_t>(rs.sy + rs.sh);
-        if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1) return;
-    }
+    int32_t clip_x0 = 0, clip_y0 = 0, clip_x1 = 0, clip_y1 = 0;
+    if (!clamp_clip_rect(dst, rs, clip_x0, clip_y0, clip_x1, clip_y1)) return;
     const int32_t y_start = (p0.y < clip_y0) ? clip_y0 : p0.y;
     const int32_t y_end   = (p2.y >= clip_y1) ? (clip_y1 - 1) : p2.y;
     const float inv_dy02 = 1.0f / dy02;
@@ -312,8 +347,8 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
         // 16-pixel perspective runs (mesa-remeber swrast 64ed3d9):
         // Divide 1/q once per 16-pixel run and step UV in 16.16 fixed point inside the run!
         float inv_q0 = (qL > 1e-6f) ? (1.0f / qL) : 1.0f;
-        int32_t u_cur = static_cast<int32_t>(sL * inv_q0 * twf);
-        int32_t v_cur = static_cast<int32_t>(tL * inv_q0 * thf);
+        int32_t u_cur = sw_f2i(sL * inv_q0 * twf);
+        int32_t v_cur = sw_f2i(tL * inv_q0 * thf);
 
         int32_t x = xL;
         while (x < xR) {
@@ -321,15 +356,15 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
             const float frun = static_cast<float>(run);
             const float s_next = sL + ds_dx * frun, t_next = tL + dt_dx * frun, q_next = qL + dq_dx * frun;
             const float inv_q1 = (q_next > 1e-6f) ? (1.0f / q_next) : 1.0f;
-            const int32_t u_next = static_cast<int32_t>(s_next * inv_q1 * twf);
-            const int32_t v_next = static_cast<int32_t>(t_next * inv_q1 * thf);
+            const int32_t u_next = sw_f2i(s_next * inv_q1 * twf);
+            const int32_t v_next = sw_f2i(t_next * inv_q1 * thf);
             const int32_t du = (run == 16) ? ((u_next - u_cur) >> 4) : ((u_next - u_cur) / run);
             const int32_t dv = (run == 16) ? ((v_next - v_cur) >> 4) : ((v_next - v_cur) / run);
 
             for (int32_t k = 0; k < run; ++k, ++x) {
                 // Early depth test BEFORE texel fetch (mesa-remeber swrast 170384d).
                 if (zline) {
-                    const uint16_t zu = (zL <= 0.0f) ? 0u : ((zL >= 65535.0f) ? 65535u : static_cast<uint16_t>(zL));
+                    const uint16_t zu = clamp_z16_f(zL);
                     const uint16_t zb = abi::le16_to_cpu(zline[x]);
                     if (rs.depth_leq ? (zu > zb) : (zu >= zb)) {
                         u_cur += du; v_cur += dv;
@@ -374,7 +409,7 @@ void sw_draw_tex_tri(const SwSurface& dst, const SwSurface& tex,
                     continue;
                 }
                 if (zline && z_write && rs.alpha_test) {
-                    const uint16_t zu = (zL <= 0.0f) ? 0u : ((zL >= 65535.0f) ? 65535u : static_cast<uint16_t>(zL));
+                    const uint16_t zu = clamp_z16_f(zL);
                     zline[x] = abi::cpu_to_le16(zu);
                 }
                 uint32_t out_rgb = white_mod

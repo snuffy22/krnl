@@ -7,6 +7,7 @@
 
 .global hal_gdt_flush
 .global hal_enter_user_mode_asm
+.global hal_resume_user_frame_asm
 .global hal_irq0_entry
 .global hal_irq1_entry
 .global hal_irq2_entry
@@ -97,6 +98,27 @@ hal_enter_user_mode_asm:
     xor %r14, %r14
     xor %r15, %r15
     iretq
+
+/*
+ * Resume any saved TrapFrame64 (freshly initialized or preempted) onto the
+ * per-CPU kernel trap stack and iretq to Ring 3 with full register state.
+ * MS x64 ABI: rcx = const TrapFrame64* tf, rdx = uint64_t kstack_top.
+ */
+hal_resume_user_frame_asm:
+    cli
+    mov $0x1B, %ax        /* Ring 3 data selector (0x18 | 3) */
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    /* Keep %gs untouched so kernel IA32_GS_BASE per-CPU pointer stays intact. */
+    mov %rdx, %rsp
+    sub $176, %rsp        /* sizeof(TrapFrame64) == 22 * 8 == 176 */
+    mov %rcx, %rsi
+    mov %rsp, %rdi
+    mov $22, %rcx
+    cld
+    rep movsq
+    jmp .Ltrap_iret
 
 .macro IRQ_STUB num vec
 hal_irq\num\()_entry:

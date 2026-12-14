@@ -28,6 +28,10 @@ constexpr uintptr_t kVirtioQueueDevHigh  = 0x0A4;
 constexpr uintptr_t kVirtioConfig        = 0x100;
 
 constexpr uint16_t kVringDescFWrite = 2;
+constexpr uint32_t kBufStride       = 1536u;
+constexpr uint16_t kMaxRxSlots      = 16u;
+constexpr uint16_t kMaxTxSlots      = 8u;
+constexpr uintptr_t kDmaWindowBytes = 0x10000u;
 
 struct VirtqDesc {
     uint64_t addr;
@@ -80,6 +84,11 @@ struct VirtioNetDev {
     NetQueue txq;
     uintptr_t pkt_va = 0;
     uint64_t pkt_pa = 0;
+    uint16_t rx_slots = 0;
+    uint16_t tx_slots = 0;
+    uint32_t tx_buf_base_off = 0;
+    uint16_t tx_free_mask = 0;
+    uint16_t tx_in_flight = 0;
 
     void notify_queue(uint16_t qidx) {
         if (is_pci_mmio) {
@@ -97,9 +106,9 @@ struct VirtioNetDev {
         auto* desc = reinterpret_cast<volatile VirtqDesc*>(rxq.va);
         auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 2);
         auto* avail_ring = reinterpret_cast<volatile uint16_t*>(rxq.va + rxq.avail_off + 4);
-        for (uint16_t i = 0; i < 4; ++i) {
-            desc[i].addr  = pkt_pa + static_cast<uint64_t>(i) * 1536u;
-            desc[i].len   = 1536;
+        for (uint16_t i = 0; i < rx_slots; ++i) {
+            desc[i].addr  = pkt_pa + static_cast<uint64_t>(i) * kBufStride;
+            desc[i].len   = kBufStride;
             desc[i].flags = kVringDescFWrite;
             desc[i].next  = 0;
             avail_ring[rxq.avail_idx % rxq.qsz] = i;
@@ -128,72 +137,122 @@ void vnet_ack_irq(NicDev* self) {
     }
 }
 
-bool vnet_wait_tx_done(VirtioNetDev* d, NicDev* self, abi::IoRing& ring,
-                       const volatile uint16_t* used_idx_ptr) {
-    if (d->base.irq_id != 0) {
-        for (uint32_t tries = 0; tries < 50u && *used_idx_ptr == d->txq.last_used_idx; ++tries) {
-            nic_wait_rx_irq(self, ring);
-        }
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 109)) > 0) {
-            ++d->base.irq_wakeups;
-            vnet_ack_irq(self);
-        }
-    } else {
-        for (uint32_t spin = 0; spin < 200000u && *used_idx_ptr == d->txq.last_used_idx; ++spin) {
-            nic_mb();
+void vnet_reap_tx(VirtioNetDev* d) {
+    const auto* used_idx_ptr = reinterpret_cast<const volatile uint16_t*>(d->txq.va + d->txq.used_off + 2);
+    const auto* used_ring = reinterpret_cast<const volatile VirtqUsedElem*>(d->txq.va + d->txq.used_off + 4);
+    const uint16_t cur_used = *used_idx_ptr;
+    if (cur_used == d->txq.last_used_idx) return;
+    nic_mb();
+    while (d->txq.last_used_idx != cur_used) {
+        const uint32_t slot = static_cast<uint32_t>(d->txq.last_used_idx) % d->txq.qsz;
+        const uint32_t desc_id = used_ring[slot].id;
+        ++d->txq.last_used_idx;
+        if (desc_id < d->tx_slots) {
+            const uint16_t bit = static_cast<uint16_t>(1u << desc_id);
+            if ((d->tx_free_mask & bit) == 0u) {
+                d->tx_free_mask |= bit;
+                if (d->tx_in_flight > 0u) --d->tx_in_flight;
+            }
+        } else if (d->tx_in_flight > 0u) {
+            --d->tx_in_flight;
         }
     }
-    nic_mb();
-    const uint16_t cur_used = *used_idx_ptr;
-    const bool completed = (cur_used != d->txq.last_used_idx);
-    d->txq.last_used_idx = cur_used;
-    return completed;
+}
+
+bool vnet_wait_tx(VirtioNetDev* d, NicDev* self, abi::IoRing& ring, bool drain_all) {
+    auto is_done = [&]() {
+        return drain_all ? (d->tx_in_flight == 0u) : (d->tx_free_mask != 0u);
+    };
+    vnet_reap_tx(d);
+    if (is_done()) return true;
+
+    const auto* used_idx_ptr = reinterpret_cast<const volatile uint16_t*>(d->txq.va + d->txq.used_off + 2);
+    for (uint32_t spin = 0; spin < 4096u; ++spin) {
+        if (*used_idx_ptr != d->txq.last_used_idx) {
+            vnet_reap_tx(d);
+            if (is_done()) return true;
+        }
+    }
+
+    if (d->base.irq_id != 0) {
+        for (uint32_t tries = 0; tries < 50u && !is_done(); ++tries) {
+            if (d->base.rx_has_pending && d->base.rx_has_pending(self)) {
+                for (uint32_t s = 0; s < 4096u && *used_idx_ptr == d->txq.last_used_idx; ++s) {}
+            } else {
+                nic_wait_rx_irq(self, ring);
+            }
+            vnet_reap_tx(d);
+        }
+    } else {
+        for (uint32_t spin = 0; spin < 200000u && !is_done(); ++spin) {
+            if (*used_idx_ptr != d->txq.last_used_idx) {
+                vnet_reap_tx(d);
+            }
+        }
+    }
+    vnet_reap_tx(d);
+    return is_done();
 }
 
 void vnet_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t frame_len) {
     auto* d = reinterpret_cast<VirtioNetDev*>(self);
-    constexpr uint32_t kTxBufOff = 0x1800;
-    auto* buf = reinterpret_cast<volatile uint8_t*>(d->pkt_va + kTxBufOff);
+    if (frame_len == 0 || frame_len > 1514u || d->tx_slots == 0) return;
+
+    vnet_reap_tx(d);
+    if (d->tx_free_mask == 0u) {
+        if (!vnet_wait_tx(d, self, ring, false)) return;
+    }
+
+    uint16_t slot = 0;
+    while (slot < d->tx_slots && (d->tx_free_mask & static_cast<uint16_t>(1u << slot)) == 0u) {
+        ++slot;
+    }
+    if (slot >= d->tx_slots) return;
+
+    const uint32_t buf_off = d->tx_buf_base_off + static_cast<uint32_t>(slot) * kBufStride;
+    auto* buf = reinterpret_cast<uint8_t*>(d->pkt_va + buf_off);
     for (size_t i = 0; i < d->hdr_len; ++i) buf[i] = 0;
-    for (size_t i = 0; i < frame_len; ++i) buf[d->hdr_len + i] = frame[i];
+    nic_fast_copy(buf + d->hdr_len, frame, frame_len);
 
     auto* desc = reinterpret_cast<volatile VirtqDesc*>(d->txq.va);
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->txq.va + d->txq.avail_off + 2);
     auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d->txq.va + d->txq.avail_off + 4);
-    auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->txq.va + d->txq.used_off + 2);
 
-    desc[0].addr  = d->pkt_pa + kTxBufOff;
-    desc[0].len   = static_cast<uint32_t>(d->hdr_len + frame_len);
-    desc[0].flags = 0;
-    desc[0].next  = 0;
+    desc[slot].addr  = d->pkt_pa + buf_off;
+    desc[slot].len   = static_cast<uint32_t>(d->hdr_len + frame_len);
+    desc[slot].flags = 0;
+    desc[slot].next  = 0;
 
-    avail_ring[d->txq.avail_idx % d->txq.qsz] = 0;
+    d->tx_free_mask &= static_cast<uint16_t>(~(1u << slot));
+    ++d->tx_in_flight;
+
+    avail_ring[d->txq.avail_idx % d->txq.qsz] = slot;
     nic_mb();
     *avail_idx_ptr = ++d->txq.avail_idx;
     nic_mb();
     d->notify_queue(1);
-    (void)vnet_wait_tx_done(d, self, ring, used_idx_ptr);
 }
 
 bool vnet_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
     auto* d = reinterpret_cast<VirtioNetDev*>(self);
-    if (shm_id == 0 || frame_len == 0 || frame_len > 1514) return false;
+    if (shm_id == 0 || frame_len == 0 || frame_len > 1514u || d->tx_slots == 0) return false;
     uint64_t payload_pa = 0;
     abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, shm_id, 0, static_cast<uint32_t>(frame_len), 1, 113);
     pin.offset = shm_off;
     pin.aux[0] = reinterpret_cast<uintptr_t>(&payload_pa);
     if (usr::ring_call(ring, pin) != 0 || payload_pa == 0) return false;
 
-    constexpr uint32_t kTxBufOff = 0x1800;
-    auto* buf = reinterpret_cast<volatile uint8_t*>(d->pkt_va + kTxBufOff);
+    if (!vnet_wait_tx(d, self, ring, true)) return false;
+
+    const uint32_t hdr_off = d->tx_buf_base_off;
+    auto* buf = reinterpret_cast<uint8_t*>(d->pkt_va + hdr_off);
     for (size_t i = 0; i < d->hdr_len; ++i) buf[i] = 0;
 
     auto* desc = reinterpret_cast<volatile VirtqDesc*>(d->txq.va);
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->txq.va + d->txq.avail_off + 2);
     auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d->txq.va + d->txq.avail_off + 4);
-    auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->txq.va + d->txq.used_off + 2);
 
-    desc[0].addr  = d->pkt_pa + kTxBufOff;
+    desc[0].addr  = d->pkt_pa + hdr_off;
     desc[0].len   = static_cast<uint32_t>(d->hdr_len);
     desc[0].flags = 1u; // NEXT
     desc[0].next  = 1;
@@ -202,12 +261,15 @@ bool vnet_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint
     desc[1].flags = 0;
     desc[1].next  = 0;
 
+    d->tx_free_mask &= static_cast<uint16_t>(~1u);
+    ++d->tx_in_flight;
+
     avail_ring[d->txq.avail_idx % d->txq.qsz] = 0;
     nic_mb();
     *avail_idx_ptr = ++d->txq.avail_idx;
     nic_mb();
     d->notify_queue(1);
-    return vnet_wait_tx_done(d, self, ring, used_idx_ptr);
+    return vnet_wait_tx(d, self, ring, true);
 }
 
 bool vnet_rx_has_pending(const NicDev* self) {
@@ -226,20 +288,20 @@ bool vnet_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len
     const uint32_t rlen = used_ring[slot].len;
     ++d->rxq.last_used_idx;
     *token_out = desc_id;
-    if (desc_id >= 4 || rlen <= d->hdr_len) {
+    if (desc_id >= d->rx_slots || rlen <= d->hdr_len) {
         *frame_out = nullptr;
         *len_out = 0;
         return true;
     }
     *frame_out = reinterpret_cast<const volatile uint8_t*>(
-        d->pkt_va + static_cast<uintptr_t>(desc_id) * 1536u + d->hdr_len);
+        d->pkt_va + static_cast<uintptr_t>(desc_id) * kBufStride + d->hdr_len);
     *len_out = rlen - static_cast<uint32_t>(d->hdr_len);
     return true;
 }
 
 void vnet_rx_repost(NicDev* self, uint32_t token) {
     auto* d = reinterpret_cast<VirtioNetDev*>(self);
-    if (token >= 4) return;
+    if (token >= d->rx_slots) return;
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->rxq.va + d->rxq.avail_off + 2);
     auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d->rxq.va + d->rxq.avail_off + 4);
     avail_ring[d->rxq.avail_idx % d->rxq.qsz] = static_cast<uint16_t>(token);
@@ -248,6 +310,39 @@ void vnet_rx_repost(NicDev* self, uint32_t token) {
     nic_mb();
     d->notify_queue(0);
     ++d->base.rx_reposted;
+}
+
+bool alloc_pkt_pool(VirtioNetDev& d, abi::IoRing& ring, uintptr_t cur_va) {
+    const uintptr_t dma_end = nic_dma_va_base() + kDmaWindowBytes;
+    if (cur_va >= dma_end) return false;
+    const uint32_t avail_bytes = static_cast<uint32_t>(dma_end - cur_va);
+
+    uint16_t rx_slots = (d.rxq.qsz < kMaxRxSlots) ? d.rxq.qsz : kMaxRxSlots;
+    uint16_t tx_slots = (d.txq.qsz < kMaxTxSlots) ? d.txq.qsz : kMaxTxSlots;
+    auto calc_bytes = [](uint16_t rx, uint16_t tx) -> uint32_t {
+        return ((static_cast<uint32_t>(rx) + static_cast<uint32_t>(tx)) * kBufStride + 4095u) & ~4095u;
+    };
+
+    uint32_t pkt_bytes = calc_bytes(rx_slots, tx_slots);
+    while (pkt_bytes > avail_bytes) {
+        if (rx_slots > 4u) {
+            --rx_slots;
+        } else if (tx_slots > 1u) {
+            --tx_slots;
+        } else {
+            return false;
+        }
+        pkt_bytes = calc_bytes(rx_slots, tx_slots);
+    }
+
+    d.pkt_va = cur_va;
+    if (!nic_alloc_dma(ring, d.pkt_va, pkt_bytes, &d.pkt_pa)) return false;
+    d.rx_slots = rx_slots;
+    d.tx_slots = tx_slots;
+    d.tx_buf_base_off = static_cast<uint32_t>(rx_slots) * kBufStride;
+    d.tx_free_mask = static_cast<uint16_t>((1u << tx_slots) - 1u);
+    d.tx_in_flight = 0;
+    return true;
 }
 
 void bind_ops(VirtioNetDev& d, abi::IoRing& ring, uint32_t irq) {
@@ -293,16 +388,17 @@ bool init_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
     uintptr_t cur_va = nic_dma_va_base();
     for (uint16_t q = 0; q < 2; ++q) {
         NetQueue& nq = (q == 0) ? d.rxq : d.txq;
+        mmio_w32(d.mmio + kVirtioQueueSel, q);
+        const uint32_t qmax = mmio_r32(d.mmio + kVirtioQueueNumMax);
+        if (qmax < 4u) return false;
+        nq.qsz = (qmax >= 16u) ? 16u : ((qmax >= 8u) ? 8u : 4u);
         nq.va = cur_va;
-        nq.qsz = 8;
-        nq.avail_off = 0x100;
-        nq.used_off = 0x200;
+        nq.avail_off = 0x100u;
+        nq.used_off = 0x200u;
         if (!nic_alloc_dma(ring, cur_va, 4096, &nq.pa)) return false;
         cur_va += 4096;
 
-        mmio_w32(d.mmio + kVirtioQueueSel, q);
-        if (mmio_r32(d.mmio + kVirtioQueueNumMax) < 8) return false;
-        mmio_w32(d.mmio + kVirtioQueueNum, 8);
+        mmio_w32(d.mmio + kVirtioQueueNum, nq.qsz);
 
         const uint64_t desc_pa  = nq.pa;
         const uint64_t avail_pa = nq.pa + nq.avail_off;
@@ -316,8 +412,7 @@ bool init_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
         mmio_w32(d.mmio + kVirtioQueueReady, 1);
     }
 
-    d.pkt_va = cur_va;
-    if (!nic_alloc_dma(ring, d.pkt_va, 8192, &d.pkt_pa)) return false;
+    if (!alloc_pkt_pool(d, ring, cur_va)) return false;
 
     mmio_w32(d.mmio + kVirtioStatus, 1u | 2u | 8u | 4u); // DRIVER_OK
     d.post_rx_buffers();
@@ -356,8 +451,7 @@ bool init_pci_io_dev(VirtioNetDev& d, abi::IoRing& ring, uint16_t port) {
         io_w32(static_cast<uint16_t>(d.io_port + 0x08), static_cast<uint32_t>(nq.pa >> 12));
     }
 
-    d.pkt_va = cur_va;
-    if (!nic_alloc_dma(ring, d.pkt_va, 8192, &d.pkt_pa)) return false;
+    if (!alloc_pkt_pool(d, ring, cur_va)) return false;
 
     io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u | 4u); // DRIVER_OK
     d.post_rx_buffers();
@@ -399,8 +493,7 @@ bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
         pci_mmio_w32(d.mmio + 0x08, static_cast<uint32_t>(nq.pa >> 12));
     }
 
-    d.pkt_va = cur_va;
-    if (!nic_alloc_dma(ring, d.pkt_va, 8192, &d.pkt_pa)) return false;
+    if (!alloc_pkt_pool(d, ring, cur_va)) return false;
 
     pci_mmio_w8(d.mmio + 0x12, 1u | 2u | 4u); // DRIVER_OK
     d.post_rx_buffers();
