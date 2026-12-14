@@ -65,6 +65,13 @@ uintptr_t fs_shm_va() {
 
 constexpr int kBlkIoMaxRetries = 500;
 
+// Re-enter kSleep after the timer wakes us to consume its deadline.
+// Otherwise a later block read can wake before blk-srv has replied.
+void blk_retry_sleep(abi::IoRing& ring, uint32_t ms) {
+    const auto sleep = usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 303);
+    while (usr::ring_call(ring, sleep) == abi::kErrAgain) {}
+}
+
 int32_t blk_ring_call_bounded(abi::IoRing& ring, const abi::Sqe& sqe) {
     int32_t r = abi::kErrAgain;
     for (int tries = 0; tries < kBlkIoMaxRetries && r == abi::kErrAgain; ++tries) {
@@ -73,7 +80,7 @@ int32_t blk_ring_call_bounded(abi::IoRing& ring, const abi::Sqe& sqe) {
             if (tries < 64) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 303));
             } else {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 303));
+                blk_retry_sleep(ring, 1u);
             }
         }
     }
@@ -116,7 +123,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (int attempt = 0; attempt < 50; ++attempt) {
         blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite);
         if (blk_fd >= 0) break;
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20u, 9));
+        blk_retry_sleep(ring, 20u);
     }
     if (blk_fd < 0) {
         usr::queue_exit(ring, 0);
