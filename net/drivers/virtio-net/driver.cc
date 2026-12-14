@@ -31,7 +31,10 @@ constexpr uint16_t kVringDescFWrite = 2;
 constexpr uint32_t kBufStride       = 1536u;
 constexpr uint16_t kMaxRxSlots      = 16u;
 constexpr uint16_t kMaxTxSlots      = 8u;
-constexpr uintptr_t kDmaWindowBytes = 0x10000u;
+// Legacy PCI can require two 32 KiB vrings plus the 36 KiB packet pool.
+// The 128 KiB DMA window ends at offset 0x130000, below the first
+// client mapping (SHM IDs start at one, at offset 0x140000 or higher).
+constexpr uintptr_t kDmaWindowBytes = 0x20000u;
 
 struct VirtqDesc {
     uint64_t addr;

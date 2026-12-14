@@ -970,6 +970,10 @@ $(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tex.o: $(USER_DIR)/gpu_sw_%.o: gpu/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
+# Keep the shader interpreter and rasterizer within the boot ELF page budget.
+$(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_sw_pipe.o: USER_CXXFLAGS += -Os
+$(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_sw_pipe.o: Makefile
+
 $(USER_DIR)/gpu_pipe.o: gpu/core/pipe.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
