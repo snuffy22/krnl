@@ -23,18 +23,14 @@ constexpr uintptr_t kRegEepromCtl   = 0x0E; // 16-bit: EEPROM Control
 
 // SCB Status (low byte) CUS / RUS masks and states
 constexpr uint8_t kScbCusMask       = 0xC0u;
-constexpr uint8_t kScbCusLpqActive  = 0x80u;
 constexpr uint8_t kScbRusMask       = 0x3Cu;
 constexpr uint8_t kScbRusSuspended  = 0x04u;
 constexpr uint8_t kScbRusReady      = 0x10u;
 
-// SCB Status (high byte) STAT_ACK bits (W1C)
-constexpr uint8_t kStatAckCx        = 0x80u; // CU Executed CB with I bit
-constexpr uint8_t kStatAckCna       = 0x20u; // CU Left Active State
-
 // SCB Command bits
 constexpr uint16_t kScbCmdMask      = 0x0100u; // M bit: mask all interrupts
 constexpr uint16_t kScbCucStart     = 0x0010u;
+constexpr uint16_t kScbCucResume    = 0x0020u;
 constexpr uint16_t kScbCucLoadBase  = 0x0060u;
 constexpr uint16_t kScbRucStart     = 0x0001u;
 constexpr uint16_t kScbRucResume    = 0x0002u;
@@ -68,11 +64,11 @@ constexpr uint16_t kTcbEof          = 0x8000u;
 constexpr uint8_t  kTcbThreshold    = 0xE0u;
 constexpr uint32_t kSimplifiedMode  = 0xFFFFFFFFu;
 
-// Ring & DMA layout constants (fits comfortably inside 64 KiB)
+// Ring & DMA layout constants (48 KiB, strictly < 64 KiB DMA VA window)
 constexpr uint32_t kRxRingSize      = 16u;
 constexpr uint32_t kTxRingSize      = 8u;
 constexpr uint32_t kBufStride       = 1536u;
-constexpr uint32_t kDmaSize         = 65536u;
+constexpr uint32_t kDmaSize         = 0xC000u; // 48 KiB (0x0000..0xBFFF)
 constexpr uint32_t kOffRfds         = 0x0000u; // 16 * 1552 = 24832 bytes (0x0000..0x60FF)
 constexpr uint32_t kOffTxCbs        = 0x7000u; //  8 * 1552 = 12416 bytes (0x7000..0xA07F)
 constexpr uint32_t kOffCmdCb        = 0xB000u; //  1 * 32   =    32 bytes (0xB000..0xB01F)
@@ -120,6 +116,7 @@ struct NicE100 {
     uint32_t rx_head = 0;
     uint32_t rx_tail = kRxRingSize - 1u;
     uint32_t tx_idx = 0;
+    bool tx_started = false;
     bool irq_masked = true;
 
     inline uint8_t  r8(uintptr_t off) const  { return *reinterpret_cast<volatile uint8_t*>(mmio + off); }
@@ -265,37 +262,44 @@ void e100_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, si
     if (!frame || len == 0u || len > 1514u) return;
     const size_t send_len = (len < 60u) ? 60u : len;
 
-    // Wait for CU to leave active state before submitting the next TxCB.
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        if ((d->r8(kRegScbStatus) & kScbCusMask) != kScbCusLpqActive) break;
-        nic_mb();
-    }
-
     const uint32_t idx = d->tx_idx;
     volatile E100TxCb& tcb = d->txcbs[idx];
-    for (size_t i = 0; i < len; ++i) tcb.data[i] = frame[i];
-    for (size_t i = len; i < send_len; ++i) tcb.data[i] = 0u;
+
+    // Wait only if the 8-entry TxCB ring is full and this slot has not completed yet.
+    if ((abi::le16_to_cpu(tcb.status) & kCbStatusComplete) == 0u) {
+        for (uint32_t spin = 0; spin < 400000u; ++spin) {
+            if ((abi::le16_to_cpu(tcb.status) & kCbStatusComplete) != 0u) break;
+            nic_mb();
+        }
+    }
+
+    auto* dst = const_cast<uint8_t*>(tcb.data);
+    nic_fast_copy(dst, frame, len);
+    for (size_t i = len; i < send_len; ++i) dst[i] = 0u;
 
     tcb.status         = 0u;
     tcb.tbd_array      = abi::cpu_to_le32(kSimplifiedMode);
     tcb.tcb_byte_count = abi::cpu_to_le16(static_cast<uint16_t>(send_len) | kTcbEof);
     tcb.threshold      = kTcbThreshold;
     tcb.tbd_number     = 0u;
-    tcb.command        = abi::cpu_to_le16(static_cast<uint16_t>(kCbCmdTx | kCbCmdEl | kCbCmdS));
+    tcb.command        = abi::cpu_to_le16(static_cast<uint16_t>(kCbCmdTx | kCbCmdS));
     nic_mb();
 
-    e100_exec_scb_cmd(d, kScbCucStart, d->txcb_pa(idx));
-
-    for (uint32_t spin = 0; spin < 400000u; ++spin) {
-        if ((abi::le16_to_cpu(tcb.status) & kCbStatusComplete) != 0u) break;
+    if (!d->tx_started) {
+        d->tx_started = true;
+        e100_exec_scb_cmd(d, kScbCucStart, d->txcb_pa(idx));
+    } else {
+        const uint32_t prev = (idx + kTxRingSize - 1u) & (kTxRingSize - 1u);
+        d->txcbs[prev].command = abi::cpu_to_le16(kCbCmdTx);
         nic_mb();
+        if ((d->r8(kRegScbStatus) & kScbCusMask) == 0u) {
+            e100_exec_scb_cmd(d, kScbCucStart, d->txcb_pa(idx));
+        } else {
+            e100_exec_scb_cmd(d, kScbCucResume, 0u, false);
+        }
     }
 
-    d->tx_idx = (idx + 1u) % kTxRingSize;
-
-    // Acknowledge CU completion status bits without touching RX bits (FR/RNR).
-    const uint8_t cu_ack = static_cast<uint8_t>(d->r8(kRegScbStatusHi) & (kStatAckCx | kStatAckCna));
-    if (cu_ack != 0u) d->w8(kRegScbStatusHi, cu_ack);
+    d->tx_idx = (idx + 1u) & (kTxRingSize - 1u);
 }
 
 bool e100_tx_direct(NicDev* /*self*/, abi::IoRing& /*ring*/, uint32_t /*shm_id*/,
@@ -439,8 +443,8 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.rx_tail = kRxRingSize - 1u;
 
     for (uint32_t i = 0; i < kTxRingSize; ++i) {
-        const uint32_t next_i = (i + 1u) % kTxRingSize;
-        d.txcbs[i].status         = 0u;
+        const uint32_t next_i = (i + 1u) & (kTxRingSize - 1u);
+        d.txcbs[i].status         = abi::cpu_to_le16(kCbStatusComplete);
         d.txcbs[i].command        = 0u;
         d.txcbs[i].link           = abi::cpu_to_le32(d.txcb_pa(next_i));
         d.txcbs[i].tbd_array      = abi::cpu_to_le32(kSimplifiedMode);
@@ -449,6 +453,7 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.txcbs[i].tbd_number     = 0u;
     }
     d.tx_idx = 0u;
+    d.tx_started = false;
     nic_mb();
 
     // 8. Start Receive Unit at RFD 0.

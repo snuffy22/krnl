@@ -11,6 +11,7 @@ extern "C" {
 
 void hal_gdt_flush(uint64_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
+[[noreturn]] void hal_resume_user_frame_asm(const void* tf, uint64_t kstack_top);
 void hal_irq0_entry();
 void hal_irq1_entry();
 void hal_irq2_entry();
@@ -600,10 +601,9 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     }
     if (flags == 0) {
         *pt_entry = 0;
+        if (g_pcid_enabled) g_pcid_dirty[slot] = 1;
         if (g_loaded_aspace[cpu] == aspace) {
             asm volatile("invlpg (%0)" : : "r"(va) : "memory");
-        } else if (g_pcid_enabled) {
-            g_pcid_dirty[slot] = 1;
         }
         return true;
     }
@@ -616,10 +616,9 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     }
 
     *pt_entry = pte;
+    if (g_pcid_enabled) g_pcid_dirty[slot] = 1;
     if (g_loaded_aspace[cpu] == aspace) {
         asm volatile("invlpg (%0)" : : "r"(va) : "memory");
-    } else if (g_pcid_enabled) {
-        g_pcid_dirty[slot] = 1;
     }
     return true;
 }
@@ -1018,6 +1017,7 @@ struct TrapFrame64 {
     uint64_t rip, cs, rflags, rsp, ss;
 };
 
+static_assert(sizeof(TrapFrame64) == 176, "TrapFrame64 size must match hal_resume_user_frame_asm");
 static_assert(sizeof(TrapFrame64) <= sizeof(hal::TaskContext), "TaskContext too small");
 TrapFrame64* g_current_task[hal::kMaxCpus]{};
 hal::TaskContext* g_current_ctx[hal::kMaxCpus]{};
@@ -1070,6 +1070,14 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         asm volatile("fxsave64 %0" : "=m"(*g_current_ctx[cpu]->fpu) :: "memory");
         g_current_ctx[cpu]->fpu_valid = 1;
     }
+    if (!ctx) {
+        g_current_ctx[cpu] = nullptr;
+        g_current_task[cpu] = nullptr;
+        g_current_aspace[cpu] = hal::kInvalidAspace;
+        aspace_switch(hal::kInvalidAspace);
+        tss_set_io_bitmap(cpu, false);
+        return;
+    }
     if (ctx != g_current_ctx[cpu]) {
         if (ctx->fpu_valid) {
             asm volatile("fxrstor64 %0" : : "m"(*ctx->fpu) : "memory");
@@ -1088,7 +1096,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 [[noreturn]] void task_run_current() {
     const uint32_t cpu = current_cpu_id();
     aspace_switch(g_current_aspace[cpu]);
-    hal_enter_user_mode_asm(g_current_task[cpu]->rip, g_current_task[cpu]->rsp, g_current_task[cpu]->rdi);
+    hal_resume_user_frame_asm(g_current_task[cpu], g_cpu_local[cpu].kstack_top);
 }
 
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId));
@@ -1496,9 +1504,9 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     if (frame->vector == 0x80) {
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->rax, frame->rdi, frame->rsi, frame->rdx);
-            if (caller) caller->rax = static_cast<uint64_t>(res);
-            else frame->rax = static_cast<uint64_t>(res);
-        } else if (caller) {
+            if (caller && g_current_task[cpu] == caller) caller->rax = static_cast<uint64_t>(res);
+            else if (!caller) frame->rax = static_cast<uint64_t>(res);
+        } else if (caller && g_current_task[cpu] == caller) {
             caller->rax = static_cast<uint64_t>(-1);
         }
         const bool same_task = (from_user && caller != nullptr && g_current_task[cpu] == caller);

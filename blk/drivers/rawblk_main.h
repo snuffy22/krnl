@@ -116,10 +116,14 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
         has_reply = false;
         if (r <= 0) continue;
 
-        int32_t rc = abi::kErrOk;
+        int32_t rc = abi::kErrInval;
         const bool is_read = (msg.op == static_cast<uint32_t>(abi::OpCode::kRead));
         const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
-        if ((is_read || is_write) && msg.shm_id != 0 && msg.len > 0 && msg.len <= 4096) {
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+            rc = abi::kErrOk;
+        } else if ((is_read || is_write) && msg.shm_id != 0 && msg.len > 0 && msg.len <= 4096 &&
+                   (msg.file_offset & 511u) == 0) {
+            const uint64_t lba = msg.file_offset >> 9;
             bool done = false;
             if (dev->io_direct_batch) {
                 uint64_t shm_pa = 0;
@@ -127,7 +131,7 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
                 pin.offset = msg.shm_offset;
                 pin.aux[0] = reinterpret_cast<uintptr_t>(&shm_pa);
                 if (usr::ring_call(ring, pin) == 0 && shm_pa != 0) {
-                    DirectReq req{is_write, msg.file_offset, shm_pa, msg.len, msg.req_id};
+                    DirectReq req{is_write, lba, shm_pa, msg.len, msg.req_id};
                     blk_mb();
                     done = dev->io_direct_batch(dev, ring, &req, 1);
                     blk_mb();
@@ -138,8 +142,8 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
                 if (base) {
                     char* target = base + msg.shm_offset;
                     blk_mb();
-                    done = is_write ? dev->write_sector(dev, ring, msg.file_offset, target, msg.len)
-                                    : dev->read_sector(dev, ring, msg.file_offset, target, msg.len);
+                    done = is_write ? dev->write_sector(dev, ring, lba, target, msg.len)
+                                    : dev->read_sector(dev, ring, lba, target, msg.len);
                     blk_mb();
                 }
             }

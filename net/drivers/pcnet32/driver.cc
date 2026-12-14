@@ -204,7 +204,7 @@ void pcnet32_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame,
     if ((abi::le16_to_cpu(td.status) & kDescOwn) != 0u) return;
 
     uint8_t* tx_slot = d->tx_bufs + static_cast<size_t>(idx) * kTxBufStride;
-    for (size_t i = 0; i < len; ++i) tx_slot[i] = frame[i];
+    nic_fast_copy(tx_slot, frame, len);
     for (size_t i = len; i < send_len; ++i) tx_slot[i] = 0;
 
     td.bcnt = abi::cpu_to_le16(pcnet_encode_bcnt(send_len));

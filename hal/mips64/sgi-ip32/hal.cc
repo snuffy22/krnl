@@ -530,15 +530,16 @@ void discover_arcs_memory() {
 } // namespace
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
-    if (g_current_task) *g_current_task = *frame;
-    TrapFrame* caller = g_current_task;
+    const bool from_user = ((frame->status >> 3) & 3u) == 2u; // CP0_Status.KSU == User
+    if (from_user && g_current_task) *g_current_task = *frame;
+    TrapFrame* caller = from_user ? g_current_task : nullptr;
 
     const uint32_t exc_code = static_cast<uint32_t>((frame->cause >> 2) & 0x1Fu);
 
     if (exc_code == 0) { // Hardware Interrupt
         if ((frame->cause & (1ULL << 15)) != 0) { // IP7: CP0_Count == CP0_Compare
             timer_tick();
-            if (g_current_task) *frame = *g_current_task;
+            if (from_user && g_current_task) *frame = *g_current_task;
             return;
         }
         return;
@@ -558,15 +559,17 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         } else if (caller) {
             caller->gpr[2] = static_cast<uint64_t>(-1);
         }
-        if (g_current_task) *frame = *g_current_task;
+        if (from_user && g_current_task) *frame = *g_current_task;
         // If CP0_Count passed CP0_Compare while interrupts were masked in kernel mode,
         // deliver the overdue timer tick immediately so heavy syscall loops never starve ticks.
         if (static_cast<int32_t>(cp0_read_count() - g_compare_target) >= 0) {
             timer_tick();
-            if (g_current_task) *frame = *g_current_task;
+            if (from_user && g_current_task) *frame = *g_current_task;
         }
         return;
     }
+
+    if (!from_user) halt();
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(

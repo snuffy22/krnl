@@ -561,6 +561,13 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         fpu_save(g_current_ctx[cpu]->fpu);
         g_current_ctx[cpu]->fpu_valid = 1;
     }
+    if (!ctx) {
+        g_current_ctx[cpu] = nullptr;
+        g_current_task[cpu] = nullptr;
+        g_current_aspace[cpu] = hal::kInvalidAspace;
+        aspace_switch(hal::kInvalidAspace);
+        return;
+    }
     if (ctx != g_current_ctx[cpu]) {
         if (ctx->fpu_valid) fpu_restore(ctx->fpu);
         else fpu_restore(g_zero_fpu);
@@ -635,8 +642,9 @@ void wait_for_interrupt() {
 
 extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
     const uint32_t cpu = current_cpu_id() % hal::kMaxCpus;
-    if (g_current_task[cpu] && (kind == 0 || kind == 1)) *g_current_task[cpu] = *frame;
-    TrapFrame* caller = (kind == 0 || kind == 1) ? g_current_task[cpu] : nullptr;
+    const bool from_user = (kind == 0 || kind == 1) && ((frame->spsr_el1 & 0xFu) == 0);
+    if (from_user && g_current_task[cpu]) *g_current_task[cpu] = *frame;
+    TrapFrame* caller = from_user ? g_current_task[cpu] : nullptr;
 
     if (kind == 1 || kind == 3) {
         const uint32_t iar = mmio_read32(kGiccIar), irq = iar & 0x3FFu;
@@ -668,14 +676,14 @@ extern "C" void hal_trap_handler(TrapFrame* frame, uint64_t kind) {
     if (kind == 0 && ec == 0x15u) {
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->x[8], frame->x[0], frame->x[1], frame->x[2]);
-            if (caller) caller->x[0] = static_cast<uint64_t>(res);
-            else frame->x[0] = static_cast<uint64_t>(res);
+            if (caller && g_current_task[cpu] == caller) caller->x[0] = static_cast<uint64_t>(res);
+            else if (!caller) frame->x[0] = static_cast<uint64_t>(res);
         }
         if (caller && g_current_task[cpu]) *frame = *g_current_task[cpu];
         return;
     }
 
-    if (kind != 0) halt();
+    if (!from_user || kind != 0) halt();
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(esr, frame->elr_el1, far);

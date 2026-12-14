@@ -12,7 +12,7 @@
 
 namespace usr {
 
-// Initialize the dynamic user-space heap allocator (backed by OpCode::kMap).
+// Initialize the dynamic user-space heap allocator (backed by OpCode::kMap); later calls are no-ops.
 void init_heap(abi::IoRing* ring);
 
 // Freestanding 16-byte-aligned dynamic allocator with free-list coalescing.

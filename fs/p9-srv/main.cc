@@ -628,7 +628,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = abi::kErrBadFd;
             } else {
                 char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
-                if (msg.shm_id != 0 && !dst) {
+                if (!dst) {
                     reply_status = abi::kErrInval;
                 } else {
                     const OpenFid& f = g_fids[fid - 1];

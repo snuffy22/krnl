@@ -387,6 +387,7 @@ struct R300Dev {
     uint16_t       device_id = 0;
     uint8_t        irq = 0;
     bool           irq_claimed = false;
+    bool           cp_ucode_loaded = false;
     R300Gen        gen = R300Gen::kR300;
     bool           is_r500 = false;
 
@@ -723,7 +724,10 @@ inline void r300_set_cached(R300Dev* d, uint32_t& slot, uintptr_t reg, uint32_t 
 }
 
 void r300_cp_init(R300Dev* d) {
-    if (d->ring_va == 0 || d->wb_va == 0) return;
+    if (!d->cp_ucode_loaded || d->ring_va == 0 || d->wb_va == 0) {
+        d->cp_enabled = false;
+        return;
+    }
     auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     for (uint32_t i = 0; i < kRingDwords; ++i) rb[i] = abi::cpu_to_le32(pm4_type2());
     *reinterpret_cast<volatile uint32_t*>(d->wb_va) = 0u;
@@ -776,7 +780,7 @@ void r300_engine_reset(R300Dev* d) {
     r300_invalidate_cache(d);
 
     ++d->cp_reset_count;
-    if (d->cp_reset_count > 3u) {
+    if (d->cp_reset_count > 3u || !d->cp_ucode_loaded) {
         d->cp_enabled = false;
     } else if (d->cp_enabled) {
         r300_cp_init(d);
@@ -1120,6 +1124,10 @@ bool r300_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
 }
 
 // --- Hardware 2D Blitter ---
+inline uint64_t r300_hw_pitch_bytes(uint32_t pitch_px, uint32_t bpp_bytes) {
+    return (static_cast<uint64_t>(pitch_px) * bpp_bytes + 63u) & ~uint64_t(63u);
+}
+
 inline uint32_t r300_pitch_offset_bpp(uint32_t mc_base, uint32_t vram_off, uint32_t pitch_px, uint32_t bpp_bytes) {
     const uint32_t pitch_64b = ((pitch_px * bpp_bytes) + 63u) >> 6;
     const uint32_t off_1k    = (mc_base + vram_off) >> 10;
@@ -1141,8 +1149,9 @@ bool r300_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     if (w == 0u || h == 0u) return true;
     auto* d = reinterpret_cast<R300Dev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || x + w > pitch_px) return false;
-    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(y) + h) * pitch_px * 4u > d->base.vram_bytes) {
+    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 4u) & 63u) != 0u || x > pitch_px || w > pitch_px - x) return false;
+    const uint64_t hw_pitch = r300_hw_pitch_bytes(pitch_px, 4u);
+    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(y) + h) * hw_pitch > d->base.vram_bytes) {
         return false;
     }
     r300_sync_3d_to_2d(d);
@@ -1163,12 +1172,13 @@ bool r300_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
                      uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     if (w == 0u || h == 0u) return true;
     auto* d = reinterpret_cast<R300Dev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || dx > pitch_px || w > pitch_px - dx ||
+    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 4u) & 63u) != 0u || dx > pitch_px || w > pitch_px - dx ||
         sx > pitch_px || w > pitch_px - sx) return false;
-    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(dy) + h) * pitch_px * 4u > d->base.vram_bytes) {
+    const uint64_t hw_pitch = r300_hw_pitch_bytes(pitch_px, 4u);
+    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(dy) + h) * hw_pitch > d->base.vram_bytes) {
         return false;
     }
-    if (static_cast<uint64_t>(src_vram_off) + (static_cast<uint64_t>(sy) + h) * pitch_px * 4u > d->base.vram_bytes) {
+    if (static_cast<uint64_t>(src_vram_off) + (static_cast<uint64_t>(sy) + h) * hw_pitch > d->base.vram_bytes) {
         return false;
     }
     r300_sync_3d_to_2d(d);
@@ -1198,9 +1208,10 @@ bool r300_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
                            uint32_t fg_rgb, uint32_t bg_rgb,
                            const uint8_t* bits, size_t bits_len) {
     auto* d = reinterpret_cast<R300Dev*>(self);
-    if (!bits || w == 0u || h == 0u || (w & 7u) != 0u || pitch_px == 0u || pitch_px > 4096u) return false;
-    if (x + w > pitch_px) return false;
-    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_px * 4u > d->base.vram_bytes) {
+    if (!bits || w == 0u || h == 0u || (w & 7u) != 0u || pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 4u) & 63u) != 0u) return false;
+    if (x > pitch_px || w > pitch_px - x) return false;
+    const uint64_t hw_pitch = r300_hw_pitch_bytes(pitch_px, 4u);
+    if (static_cast<uint64_t>(dst_vram_off) + (static_cast<uint64_t>(y) + h) * hw_pitch > d->base.vram_bytes) {
         return false;
     }
     const size_t need_bytes = (w / 8u) * h;
@@ -1257,8 +1268,9 @@ bool r300_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                        uint32_t w, uint32_t h, uint16_t z16) {
     if (w == 0u || h == 0u) return true;
     auto* d = reinterpret_cast<R300Dev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || w > pitch_px || h > 4095u) return false;
-    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * pitch_px * 2u > d->base.vram_bytes) {
+    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 2u) & 63u) != 0u || w > pitch_px || h > 4095u) return false;
+    const uint64_t hw_pitch = r300_hw_pitch_bytes(pitch_px, 2u);
+    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * hw_pitch > d->base.vram_bytes) {
         return false;
     }
     r300_sync_3d_to_2d(d);
@@ -1280,8 +1292,9 @@ bool r300_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                          uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) {
     if (w == 0u || h == 0u) return true;
     auto* d = reinterpret_cast<R300Dev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || w > pitch_px || h > 4095u) return false;
-    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * pitch_px * 4u > d->base.vram_bytes) {
+    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 4u) & 63u) != 0u || w > pitch_px || h > 4095u) return false;
+    const uint64_t hw_pitch = r300_hw_pitch_bytes(pitch_px, 4u);
+    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * hw_pitch > d->base.vram_bytes) {
         return false;
     }
     const uint32_t wmask = ((clear_mask & 1u) ? 0x00FFFFFFu : 0u) |

@@ -163,8 +163,8 @@ constexpr uint32_t kStKernelSf0      = 0x0400u; // 1024 B (SF EU Kernel: Gouraud
 constexpr uint32_t kStKernelSf1      = 0x0800u; // 1024 B (SF EU Kernel: 1-Tex + Spec/Fog)
 constexpr uint32_t kStKernelSf2      = 0x0C00u; // 1024 B (SF EU Kernel: 2-Tex + Spec/Fog)
 constexpr uint32_t kStKernelWmDyn    = 0x1000u; // 2048 B (Dynamic Gen4/Gen4.5 WM EU Kernel)
-constexpr uint32_t kStKernelTgsiBase = 0x2000u; // 16 x 1024 B (Compiled TGSI Fragment Shaders)
-constexpr uint32_t kStKernelTgsiSize = 0x0400u;
+constexpr uint32_t kStKernelTgsiBase = 0x2000u; // 16 x 2048 B (Compiled TGSI Fragment Shaders)
+constexpr uint32_t kStKernelTgsiSize = 0x0800u;
 constexpr size_t   kMaxI965Shaders   = 16u;
 
 uintptr_t i965_dma_va_base() {
@@ -529,8 +529,10 @@ void write_kernel(I965Dev* d, uint32_t pool_off, const EuInst* prog, size_t coun
 struct EuProg {
     EuInst insns[96]{};
     uint32_t count = 0u;
+    bool overflow = false;
     void emit(const EuInst& ins) {
         if (count < 96u) insns[count++] = ins;
+        else overflow = true;
     }
     // Emit Gen4.5 single-instruction `pln` or Gen4 `line` + `mac` pair for attribute interpolation.
     void emit_interp(I965Gen gen, uint32_t dst_file, uint32_t dst_reg, uint32_t coeff_grf, uint32_t xy_grf) {
@@ -1058,10 +1060,11 @@ bool i965_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
     if (!d->ring_ready || !bits || w == 0u || h == 0u || pitch_px == 0u) return false;
     if (dst_vram_off >= d->base.vram_bytes) return false;
     const uint32_t row_bytes = (w + 7u) >> 3;
-    const uint32_t total_bytes = row_bytes * h;
-    if (total_bytes > bits_len) return false;
+    const uint64_t total_bytes64 = static_cast<uint64_t>(row_bytes) * h;
+    if (total_bytes64 > bits_len || total_bytes64 > 1000u) return false;
+    const uint32_t total_bytes = static_cast<uint32_t>(total_bytes64);
     const uint32_t imm_dwords = (total_bytes + 3u) >> 2;
-    if (imm_dwords > 256u) return false;
+    if (imm_dwords > 250u) return false; // 5 + imm_dwords must fit in 8-bit length field (<= 255)
     if (!i965_ring_wait_space(d, 7u + imm_dwords)) return false;
 
     const uint32_t pitch_bytes = pitch_px * 4u;
@@ -1835,6 +1838,7 @@ bool i965_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
     }
     if (emitted == 0u) return false;
     p.emit(eu_send(kEuExec8, 0, 0, kSfidDataPort, 6u, 0u, kDpRtWriteSimd8, true));
+    if (p.overflow || static_cast<uint32_t>(p.count) * 16u > kStKernelTgsiSize) return false;
 
     size_t slot = kMaxI965Shaders;
     for (size_t i = 0; i < kMaxI965Shaders; ++i) {

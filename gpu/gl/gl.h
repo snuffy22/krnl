@@ -577,14 +577,35 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count);
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices);
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices);
 
-// Shaders & Programs (GLSL ES -> GfxIr -> TGSI)
+// Shaders & Programs (GL 2.0 / GLSL -> GfxIr -> TGSI)
+#define GL_COMPILE_STATUS                     0x8B81
+#define GL_LINK_STATUS                        0x8B82
 GLuint glCreateShader(GLenum type);
 void   glShaderSource(GLuint shader, GLsizei count, const GLchar* const* strings, const GLint* lengths);
 void   glCompileShader(GLuint shader);
+void   glDeleteShader(GLuint shader);
+void   glGetShaderiv(GLuint shader, GLenum pname, GLint* params);
 GLuint glCreateProgram(void);
 void   glAttachShader(GLuint program, GLuint shader);
 void   glLinkProgram(GLuint program);
 void   glUseProgram(GLuint program);
+void   glDeleteProgram(GLuint program);
+void   glGetProgramiv(GLuint program, GLenum pname, GLint* params);
+
+// Framebuffer Objects (GL_EXT_framebuffer_object / GL 3.0)
+#define GL_FRAMEBUFFER                        0x8D40
+#define GL_FRAMEBUFFER_EXT                    0x8D40
+#define GL_FRAMEBUFFER_BINDING                0x8CA6
+#define GL_COLOR_ATTACHMENT0                  0x8CE0
+#define GL_COLOR_ATTACHMENT0_EXT              0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE               0x8CD5
+#define GL_FRAMEBUFFER_COMPLETE_EXT           0x8CD5
+#define GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT  0x8CD6
+void   glGenFramebuffers(GLsizei n, GLuint* framebuffers);
+void   glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers);
+void   glBindFramebuffer(GLenum target, GLuint framebuffer);
+void   glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
+GLenum glCheckFramebufferStatus(GLenum target);
 
 // Extension lookup helper (used by SDL_GL_GetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);

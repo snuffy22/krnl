@@ -63,12 +63,21 @@ hal_vec_sc:
     b       hal_trap_common
 
 hal_trap_common:
-    /* Save user r1 (sp) in r0, switch r1 to kernel trap stack (SPRG2) */
+    /* Preserve original CR in ctr (original ctr is already in SPRG1), then test
+     * SRR1.PR (0x4000): switch to kernel trap stack (SPRG2) only for user traps. */
+    mfcr    %r0
+    mtctr   %r0
+    mfsrr1  %r0
+    andi.   %r0, %r0, 0x4000
     mr      %r0, %r1
+    beq     .Lfrom_super
     mfsprg  %r1, 2
+.Lfrom_super:
     addi    %r1, %r1, -320
 
     std     %r0, 8(%r1)      /* r1 (old sp) */
+    mfctr   %r0
+    std     %r0, 272(%r1)    /* cr */
     mfsprg  %r0, 0
     std     %r0, 0(%r1)      /* r0 */
     std     %r2, 16(%r1)     /* r2 */
@@ -109,8 +118,6 @@ hal_trap_common:
     std     %r0, 256(%r1)
     mfsprg  %r0, 1
     std     %r0, 264(%r1)
-    mfcr    %r0
-    std     %r0, 272(%r1)
     mfxer   %r0
     std     %r0, 280(%r1)
     mfsrr0  %r0

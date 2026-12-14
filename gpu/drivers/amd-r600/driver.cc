@@ -290,6 +290,7 @@ struct R600Dev {
     uint16_t     device_id = 0;
     uint8_t      irq = 0;
     bool         irq_claimed = false;
+    bool         cp_ucode_loaded = false;
 
     // GPU MC VRAM base address
     uint64_t     vram_mc_base = 0;
@@ -766,7 +767,10 @@ void r600_invalidate_cache(R600Dev* d) {
 }
 
 bool r600_ring_init(R600Dev* d) {
-    if (d->ring_va == 0 || d->wb_va == 0) return false;
+    if (!d->cp_ucode_loaded || d->ring_va == 0 || d->wb_va == 0) {
+        d->ring_ready = false;
+        return false;
+    }
 
     // Halt ME and perform GRBM soft reset
     w32(d, kRegCpMeCntl, 1u << 28);
@@ -809,6 +813,10 @@ bool r600_ring_init(R600Dev* d) {
 
 void r600_ring_reset(R600Dev* d) {
     ++d->reset_count;
+    if (d->reset_count > 3u || !d->cp_ucode_loaded) {
+        d->ring_ready = false;
+        return;
+    }
     (void)r600_ring_init(d);
 }
 
@@ -1413,7 +1421,7 @@ bool r600_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         vb[i * 6u + 5u] = 0u;
     }
 
-    if (!r600_ring_wait_space(d, 128u)) return false;
+    if (!r600_ring_wait_space(d, 256u)) return false;
     r600_emit_static_init(d);
     auto emit = [d](uint32_t dw) { r600_ring_emit(d, dw); };
 
@@ -1486,7 +1494,7 @@ bool r600_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
         vb[i * 8u + 7u] = abi::cpu_to_le32(f2u(tv[i]));
     }
 
-    if (!r600_ring_wait_space(d, 160u)) return false;
+    if (!r600_ring_wait_space(d, 256u)) return false;
     r600_emit_static_init(d);
     auto emit = [d](uint32_t dw) { r600_ring_emit(d, dw); };
 
@@ -1572,7 +1580,7 @@ bool r600_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
         vb[i * 8u + 7u] = abi::cpu_to_le32(f2u(tv[i]));
     }
 
-    if (!r600_ring_wait_space(d, 160u)) return false;
+    if (!r600_ring_wait_space(d, 256u)) return false;
     r600_emit_static_init(d);
     auto emit = [d](uint32_t dw) { r600_ring_emit(d, dw); };
 
@@ -1625,7 +1633,7 @@ bool r600_clear_depth_common(R600Dev* d, uint32_t z_vram_off, uint32_t pitch_px,
         vb[i * 6u + 5u] = 0u;
     }
 
-    if (!r600_ring_wait_space(d, 128u)) return false;
+    if (!r600_ring_wait_space(d, 256u)) return false;
     r600_emit_static_init(d);
     auto emit = [d](uint32_t dw) { r600_ring_emit(d, dw); };
 
@@ -1772,7 +1780,7 @@ bool r600_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch
         vb[i * 6u + 5u] = 0u;
     }
 
-    if (!r600_ring_wait_space(d, 256u)) return false;
+    if (!r600_ring_wait_space(d, 384u)) return false;
     r600_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, vb_mc, 3u * 24u, 24u);
     r600_emit_draw(d, kVgtPrimTriList, 3u);
@@ -1809,7 +1817,7 @@ bool r600_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
         vb[i * 8u + 7u] = abi::cpu_to_le32(f2u(static_cast<float>(vs[i]) * inv_uv));
     }
 
-    if (!r600_ring_wait_space(d, 256u)) return false;
+    if (!r600_ring_wait_space(d, 384u)) return false;
     r600_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                        1u, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u, vb_mc, 3u * 32u, 32u);
     r600_emit_draw(d, kVgtPrimTriList, 3u);
@@ -1845,7 +1853,7 @@ bool r600_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
             vb[i * 8u + 6u] = abi::cpu_to_le32(f2u(static_cast<float>(v.u) * inv_uv));
             vb[i * 8u + 7u] = abi::cpu_to_le32(f2u(static_cast<float>(v.v) * inv_uv));
         }
-        if (!r600_ring_wait_space(d, 256u)) return false;
+        if (!r600_ring_wait_space(d, 384u)) return false;
         r600_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                            1u, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u, vb_mc, vcount * 32u, 32u);
         r600_emit_draw(d, kVgtPrimTriList, vcount);
@@ -1889,7 +1897,7 @@ bool r600_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pit
             vb[i * 10u + 8u] = abi::cpu_to_le32(f2u(static_cast<float>(v.u1) * inv_uv));
             vb[i * 10u + 9u] = abi::cpu_to_le32(f2u(static_cast<float>(v.v1) * inv_uv));
         }
-        if (!r600_ring_wait_space(d, 256u)) return false;
+        if (!r600_ring_wait_space(d, 384u)) return false;
         r600_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                            2u, tex0_vram_off, tex0_w, tex0_h,
                            tex1_vram_off, tex1_w, tex1_h, tex1_flags, vb_mc, vcount * 40u, 40u);
@@ -1920,7 +1928,7 @@ bool r600_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
         const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);
         for (uint32_t i = 0; i < total_dw; ++i) vb[i] = abi::cpu_to_le32(src[i]);
 
-        if (!r600_ring_wait_space(d, 256u)) return false;
+        if (!r600_ring_wait_space(d, 384u)) return false;
         r600_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                            1u, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u, vb_mc, total_dw * 4u, 32u);
         r600_emit_draw(d, kVgtPrimTriList, vcount);
@@ -1954,7 +1962,7 @@ bool r600_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t p
         const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);
         for (uint32_t i = 0; i < total_dw; ++i) vb[i] = abi::cpu_to_le32(src[i]);
 
-        if (!r600_ring_wait_space(d, 256u)) return false;
+        if (!r600_ring_wait_space(d, 384u)) return false;
         r600_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                            2u, tex0_vram_off, tex0_w, tex0_h,
                            tex1_vram_off, tex1_w, tex1_h, tex1_flags, vb_mc, total_dw * 4u, 40u);
@@ -2268,6 +2276,8 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     (void)r600_ring_init(&d);
+    d.base.hw_2d_accel = d.ring_ready;
+    d.base.hw_3d_accel = d.ring_ready;
 
     // Adopt active BIOS VBE / UEFI GOP 32bpp mode if already configured
     abi::FbBootInfo binfo{};

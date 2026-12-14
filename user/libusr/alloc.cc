@@ -51,7 +51,9 @@ BlockHeader* grow_heap(size_t min_bytes) {
 
 } // namespace
 
+// Idempotent so libraries can make sure the heap exists without dropping the caller's blocks.
 void init_heap(abi::IoRing* ring) {
+    if (g_heap_ring) return;
     g_heap_ring = ring;
     g_heap_head = nullptr;
 }

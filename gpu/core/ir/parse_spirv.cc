@@ -189,6 +189,7 @@ bool parse_spirv(const uint32_t* words, size_t word_count, IrModule& out) {
                 SpvIdInfo& dst = ids[words[pc + 2u]];
                 const float v = bits_to_f32(words[pc + 3u]);
                 dst.kind = SpvIdKind::kConst;
+                dst.vec_len = 1u;
                 dst.cval[0] = v; dst.cval[1] = v; dst.cval[2] = v; dst.cval[3] = v;
                 dst.ir_val = out.emit_const(v, v, v, v);
             }
@@ -198,6 +199,9 @@ bool parse_spirv(const uint32_t* words, size_t word_count, IrModule& out) {
             if (wc >= 4u && words[pc + 2u] < bound) {
                 SpvIdInfo& dst = ids[words[pc + 2u]];
                 dst.kind = SpvIdKind::kConst;
+                const uint32_t res_ty = words[pc + 1u];
+                dst.vec_len = (res_ty < bound && ids[res_ty].vec_len > 0u)
+                    ? ids[res_ty].vec_len : static_cast<uint8_t>(wc - 3u);
                 for (uint32_t c = 0u; c < 4u; ++c) {
                     if (pc + 3u + c < pc + wc && words[pc + 3u + c] < bound) {
                         dst.cval[c] = ids[words[pc + 3u + c]].cval[0];
@@ -212,6 +216,8 @@ bool parse_spirv(const uint32_t* words, size_t word_count, IrModule& out) {
         case kSpvOpVariable:
             if (wc >= 4u && words[pc + 2u] < bound) {
                 SpvIdInfo& v = ids[words[pc + 2u]];
+                const uint32_t ty = words[pc + 1u];
+                if (ty < bound && ids[ty].vec_len > 0u) v.vec_len = ids[ty].vec_len;
                 const uint32_t sc = words[pc + 3u];
                 if (sc == kSpvStorageInput) {
                     v.kind = SpvIdKind::kVarIn;
@@ -234,6 +240,8 @@ bool parse_spirv(const uint32_t* words, size_t word_count, IrModule& out) {
             if (wc >= 4u && words[pc + 2u] < bound && words[pc + 3u] < bound) {
                 SpvIdInfo& dst = ids[words[pc + 2u]];
                 const SpvIdInfo& ptr = ids[words[pc + 3u]];
+                const uint32_t res_ty = words[pc + 1u];
+                dst.vec_len = (res_ty < bound && ids[res_ty].vec_len > 0u) ? ids[res_ty].vec_len : ptr.vec_len;
                 if (ptr.kind == SpvIdKind::kVarIn) {
                     dst.kind = SpvIdKind::kValue;
                     dst.ir_val = out.emit_load_in(ptr.slot);
@@ -267,10 +275,14 @@ bool parse_spirv(const uint32_t* words, size_t word_count, IrModule& out) {
                     if (op == kSpvOpFSub) irop = IrOp::kSub;
                     else if (op == kSpvOpFMul || op == kSpvOpVectorTimesScalar) irop = IrOp::kMul;
                     else if (op == kSpvOpDot) {
-                        const uint32_t ty = words[pc + 1u];
-                        irop = (ty < bound && ids[ty].vec_len == 3u) ? IrOp::kDp3 : IrOp::kDp4;
+                        const uint8_t vlen = ids[words[pc + 3u]].vec_len;
+                        if (vlen == 3u) irop = IrOp::kDp3;
+                        else if (vlen == 4u) irop = IrOp::kDp4;
+                        else return false;
                     }
+                    const uint32_t res_ty = words[pc + 1u];
                     ids[words[pc + 2u]].kind = SpvIdKind::kValue;
+                    ids[words[pc + 2u]].vec_len = (res_ty < bound && ids[res_ty].vec_len > 0u) ? ids[res_ty].vec_len : 1u;
                     ids[words[pc + 2u]].ir_val = out.emit_binop(irop, a, b);
                 }
             }
@@ -281,7 +293,9 @@ bool parse_spirv(const uint32_t* words, size_t word_count, IrModule& out) {
                 const SpvIdInfo& samp = ids[words[pc + 3u]];
                 const SpvIdInfo& coord = ids[words[pc + 4u]];
                 if (samp.kind == SpvIdKind::kSamplerVal && coord.ir_val != kInvalidVal) {
+                    const uint32_t res_ty = words[pc + 1u];
                     ids[words[pc + 2u]].kind = SpvIdKind::kValue;
+                    ids[words[pc + 2u]].vec_len = (res_ty < bound && ids[res_ty].vec_len > 0u) ? ids[res_ty].vec_len : 4u;
                     ids[words[pc + 2u]].ir_val = out.emit_tex2d(samp.slot, coord.ir_val);
                 }
             }
@@ -293,8 +307,38 @@ bool parse_spirv(const uint32_t* words, size_t word_count, IrModule& out) {
             break;
         }
 
-        default:
+        // Benign metadata, debug, declaration, and function-structure opcodes
+        case 0u:   // OpNop
+        case 2u:   // OpSourceContinued
+        case 3u:   // OpSource
+        case 4u:   // OpSourceExtension
+        case 5u:   // OpName
+        case 6u:   // OpMemberName
+        case 7u:   // OpString
+        case 8u:   // OpLine
+        case 10u:  // OpExtension
+        case 11u:  // OpExtInstImport
+        case 14u:  // OpMemoryModel
+        case kSpvOpEntryPoint:
+        case 16u:  // OpExecutionMode
+        case 17u:  // OpCapability
+        case 19u:  // OpTypeVoid
+        case 20u:  // OpTypeBool
+        case 21u:  // OpTypeInt
+        case 33u:  // OpTypeFunction
+        case 54u:  // OpFunction
+        case 55u:  // OpFunctionParameter
+        case 56u:  // OpFunctionEnd
+        case kSpvOpDecorate:
+        case 72u:  // OpMemberDecorate
+        case 248u: // OpLabel
+        case 253u: // OpReturn
+        case 254u: // OpReturnValue
+        case 317u: // OpNoLine
             break;
+
+        default:
+            return false;
         }
         pc += wc;
     }

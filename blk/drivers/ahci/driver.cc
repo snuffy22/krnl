@@ -23,11 +23,13 @@ struct AhciPrdtEntry {
     uint32_t dbc;   // Byte count - 1 (bits 21:0)
 };
 
+constexpr size_t kAhciMaxPrdt = 16;
+
 struct AhciCmdTable {
     uint8_t cfis[64];
     uint8_t acmd[16];
     uint8_t rsv[48];
-    AhciPrdtEntry prdt[1];
+    AhciPrdtEntry prdt[kAhciMaxPrdt];
 };
 
 struct AhciDev {
@@ -36,6 +38,7 @@ struct AhciDev {
     uintptr_t port = 0;
     uintptr_t dma_va = 0;
     uint64_t  dma_pa = 0;
+    bool      irq_wait_broken = false;
 };
 
 AhciDev g_ahci{};
@@ -124,9 +127,16 @@ bool ahci_start_port(uintptr_t port, abi::IoRing& ring) {
     return false;
 }
 
-bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
-    if (!d || d->port == 0 || phys_buf == 0 || byte_len == 0 || (byte_len & 511u) != 0) return false;
-    const uint32_t nsecs = byte_len / 512u;
+bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) {
+    if (!d || d->port == 0 || !segs || seg_count == 0 || seg_count > kAhciMaxPrdt) return false;
+    uint32_t total_bytes = 0;
+    for (size_t i = 0; i < seg_count; ++i) {
+        if (segs[i].phys_addr == 0 || segs[i].byte_len == 0 || segs[i].byte_len > 4194304u) return false;
+        if (total_bytes > 131072u - segs[i].byte_len) return false;
+        total_bytes += segs[i].byte_len;
+    }
+    if (total_bytes == 0 || (total_bytes & 511u) != 0) return false;
+    const uint32_t nsecs = total_bytes / 512u;
     if (nsecs == 0 || nsecs > 256u) return false;
     if (!ahci_port_link_active(d->port)) return false;
 
@@ -148,13 +158,14 @@ bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector
 
     auto* hdr = reinterpret_cast<volatile AhciCmdHeader*>(d->dma_va + kClbOff);
     hdr[0].flags = abi::cpu_to_le16(static_cast<uint16_t>(5u | (is_write ? (1u << 6) : 0u)));
-    hdr[0].prdtl = abi::cpu_to_le16(1u);
+    hdr[0].prdtl = abi::cpu_to_le16(static_cast<uint16_t>(seg_count));
     hdr[0].prdbc = 0;
     hdr[0].ctba  = abi::cpu_to_le32(static_cast<uint32_t>((d->dma_pa + kCtbaOff) & 0xFFFFFFFFu));
     hdr[0].ctbau = abi::cpu_to_le32(static_cast<uint32_t>((d->dma_pa + kCtbaOff) >> 32));
 
     auto* tbl = reinterpret_cast<volatile AhciCmdTable*>(d->dma_va + kCtbaOff);
-    for (size_t i = 0; i < 64; ++i) tbl->cfis[i] = 0;
+    auto* cfis32 = reinterpret_cast<volatile uint32_t*>(tbl->cfis);
+    for (size_t i = 0; i < 5; ++i) cfis32[i] = 0;
     tbl->cfis[0]  = 0x27u; // FIS_TYPE_REG_H2D
     tbl->cfis[1]  = 0x80u; // Command bit = 1
     tbl->cfis[2]  = is_write ? 0x35u : 0x25u; // WRITE_DMA_EXT / READ_DMA_EXT
@@ -168,47 +179,91 @@ bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector
     tbl->cfis[12] = static_cast<uint8_t>(nsecs & 0xFFu);
     tbl->cfis[13] = static_cast<uint8_t>((nsecs >> 8) & 0xFFu);
 
-    tbl->prdt[0].dba  = abi::cpu_to_le32(static_cast<uint32_t>(phys_buf & 0xFFFFFFFFu));
-    tbl->prdt[0].dbau = abi::cpu_to_le32(static_cast<uint32_t>(phys_buf >> 32));
-    tbl->prdt[0].rsv  = 0;
-    tbl->prdt[0].dbc  = abi::cpu_to_le32((byte_len - 1u) | (1u << 31));
+    for (size_t i = 0; i < seg_count; ++i) {
+        tbl->prdt[i].dba  = abi::cpu_to_le32(static_cast<uint32_t>(segs[i].phys_addr & 0xFFFFFFFFu));
+        tbl->prdt[i].dbau = abi::cpu_to_le32(static_cast<uint32_t>(segs[i].phys_addr >> 32));
+        tbl->prdt[i].rsv  = 0;
+        const uint32_t ioc = (i + 1 == seg_count) ? (1u << 31) : 0u;
+        tbl->prdt[i].dbc  = abi::cpu_to_le32((segs[i].byte_len - 1u) | ioc);
+    }
 
     blk_mb();
     a_w32(d->port + 0x38, 1u); // PxCI = slot 0
 
-    for (int t = 0; t < 200000; ++t) {
-        const uint32_t ci = a_r32(d->port + 0x38);
+    auto finish_check = [&]() -> bool {
         const uint32_t is = a_r32(d->port + 0x10);
-        if ((ci & 1u) == 0) {
-            if (is != 0) a_w32(d->port + 0x10, is); // Clear PxIS status bits
-            const uint32_t gis = a_r32(d->abar + 0x08);
-            if (gis != 0) a_w32(d->abar + 0x08, gis); // Clear global IS
-            if (d->base.irq_id != 0) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 124));
-            }
-            const uint32_t tfd = a_r32(d->port + 0x20);
-            if ((is & kPxIsErrMask) != 0 || (tfd & 0x89u) != 0) {
-                a_w32(d->port + 0x30, 0xFFFFFFFFu);
-                return false;
-            }
-            blk_mb();
-            return true;
+        if (is != 0) a_w32(d->port + 0x10, is); // Clear PxIS status bits
+        const uint32_t gis = a_r32(d->abar + 0x08);
+        if (gis != 0) a_w32(d->abar + 0x08, gis); // Clear global IS
+        const uint32_t tfd = a_r32(d->port + 0x20);
+        if ((is & kPxIsErrMask) != 0 || (tfd & 0x89u) != 0) {
+            a_w32(d->port + 0x30, 0xFFFFFFFFu);
+            return false;
         }
-        if ((is & kPxIsErrMask) != 0) {
+        blk_mb();
+        return true;
+    };
+
+    // Fast path: brief poll for immediate completion before blocking on IRQ.
+    for (int fast = 0; fast < 64; ++fast) {
+        if ((a_r32(d->port + 0x38) & 1u) == 0) {
+            return finish_check();
+        }
+    }
+
+    // IRQ-driven wait when IRQ is claimed and delivering wakeups.
+    if (d->base.irq_id != 0 && !d->irq_wait_broken) {
+        bool fallback = false;
+        for (uint32_t tries = 0; tries < 200u; ++tries) {
+            const int32_t r = usr::ring_call(
+                ring, usr::make_sqe(abi::OpCode::kIrqWait, d->base.irq_id, 0, 0, 10u, 124));
+            if (r > 0) {
+                ++d->base.irq_wakeups;
+            }
+            if ((a_r32(d->port + 0x38) & 1u) == 0) {
+                if (r == 0) {
+                    // Command finished during timeout with no IRQ delivered; disable kIrqWait.
+                    d->irq_wait_broken = true;
+                }
+                return finish_check();
+            }
+            if ((a_r32(d->port + 0x10) & kPxIsErrMask) != 0) {
+                break;
+            }
+            if (r < 0) {
+                d->irq_wait_broken = true;
+                fallback = true;
+                break;
+            }
+        }
+        if (!fallback) {
+            // Timeout or fatal error.
+            a_w32(d->port + 0x10, 0xFFFFFFFFu);
+            a_w32(d->port + 0x30, 0xFFFFFFFFu);
+            const uint32_t gis = a_r32(d->abar + 0x08);
+            if (gis != 0) a_w32(d->abar + 0x08, gis);
+            if (ahci_stop_port(d->port, ring)) {
+                (void)ahci_start_port(d->port, ring);
+            }
+            return false;
+        }
+    }
+
+    // Bounded polling fallback when no IRQ is claimed or IRQ delivery is unavailable.
+    for (int t = 0; t < 200000; ++t) {
+        if ((a_r32(d->port + 0x38) & 1u) == 0) {
+            return finish_check();
+        }
+        if ((t & 0x0F) == 0x0F && (a_r32(d->port + 0x10) & kPxIsErrMask) != 0) {
             break; // Fatal task-file / host-bus / interface error
         }
         if ((t & 0xFF) == 0xFF) {
-            if (d->base.irq_id != 0 &&
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.irq_id, 0, 0, 0, 125)) > 0) {
-                ++d->base.irq_wakeups;
-            }
             if (t >= 4096 && (t & 0x3FF) == 0x3FF) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 123));
             } else {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 123));
             }
         }
-        blk_mb();
     }
 
     // Timeout or fatal error: clear interrupt/error state and restart port engine so slot 0 doesn't wedge.
@@ -220,6 +275,16 @@ bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector
         (void)ahci_start_port(d->port, ring);
     }
     return false;
+}
+
+bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
+    const SgSeg seg{phys_buf, byte_len};
+    return ahci_exec_sg(d, ring, is_write, sector, &seg, 1u);
+}
+
+bool ahci_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) {
+    auto* d = reinterpret_cast<AhciDev*>(self);
+    return ahci_exec_sg(d, ring, is_write, sector, segs, seg_count);
 }
 
 bool ahci_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
@@ -317,9 +382,11 @@ BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             d.base.irq_id = pinfo.irq;
         }
     }
+    d.base.max_dma_bytes = 65536u;
     d.base.read_sector = ahci_read_sector;
     d.base.write_sector = ahci_write_sector;
     d.base.io_direct_batch = ahci_io_direct_batch;
+    d.base.io_direct_sg = ahci_io_direct_sg;
     return &d.base;
 }
 

@@ -539,6 +539,13 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         fpu_save(g_current_ctx[cpu]->fpu);
         g_current_ctx[cpu]->fpu_valid = 1;
     }
+    if (!ctx) {
+        g_current_ctx[cpu] = nullptr;
+        g_current_task[cpu] = nullptr;
+        g_current_aspace[cpu] = hal::kInvalidAspace;
+        aspace_switch(hal::kInvalidAspace);
+        return;
+    }
     if (ctx != g_current_ctx[cpu]) {
         if (ctx->fpu_valid) fpu_restore(ctx->fpu);
         else fpu_restore(g_zero_fpu);
@@ -676,9 +683,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         else frame->sepc += 4;
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->a7, frame->a0, frame->a1, frame->a2);
-            if (caller) caller->a0 = static_cast<uintptr_t>(res);
-            else frame->a0 = static_cast<uintptr_t>(res);
-        } else if (caller) {
+            if (caller && g_current_task[cpu] == caller) caller->a0 = static_cast<uintptr_t>(res);
+            else if (!caller) frame->a0 = static_cast<uintptr_t>(res);
+        } else if (caller && g_current_task[cpu] == caller) {
             caller->a0 = static_cast<uintptr_t>(-1);
         }
         if (from_user && g_current_task[cpu]) *frame = *g_current_task[cpu];

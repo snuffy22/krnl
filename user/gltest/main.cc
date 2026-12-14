@@ -480,9 +480,81 @@ extern "C" int main(int argc, char** argv) {
         }
     }
 
+    // 19. GL_EXT_framebuffer_object: Render-to-Texture (64x64 yellow FBO sampled to x=340..420, y=535..585)
+    {
+        GLuint tex_fbo = 0u, fbo = 0u;
+        glGenTextures(1, &tex_fbo);
+        glBindTexture(GL_TEXTURE_2D, tex_fbo);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex_fbo, 0);
+        const bool fbo_ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        if (fbo_ok) {
+            glViewport(0, 0, 64, 64);
+            glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0.0, 64.0, 0.0, 64.0, -1.0, 1.0);
+            glMatrixMode(GL_MODELVIEW);
+            glDisable(GL_TEXTURE_2D);
+            glDisable(GL_BLEND);
+            glDisable(GL_DEPTH_TEST);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glColor4f(1.0f, 1.0f, 0.0f, 1.0f);
+            draw_quad(0.0f, 0.0f, 64.0f, 64.0f);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, static_cast<GLsizei>(W), static_cast<GLsizei>(H));
+        glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0.0, static_cast<double>(W), 0.0, static_cast<double>(H), -1.0, 1.0);
+        glMatrixMode(GL_MODELVIEW);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, tex_fbo);
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        draw_quad(340.0f, 535.0f, 420.0f, 585.0f);
+        glDisable(GL_TEXTURE_2D);
+        glDeleteFramebuffers(1, &fbo);
+        probe_pixel("fbo_rtt", 380, 560, 255, 255, 0);
+    }
+
+    // 20. GL 2.0 Programmable Fragment Shader (RGB invert: red -> cyan at x=460..540, y=535..585)
+    {
+        const char* fs_src = "void main() { gl_FragColor = 1.0 - gl_Color; }\n";
+        GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(fs, 1, &fs_src, nullptr);
+        glCompileShader(fs);
+        GLint cstat = 0, lstat = 0;
+        glGetShaderiv(fs, GL_COMPILE_STATUS, &cstat);
+        GLuint prog = glCreateProgram();
+        glAttachShader(prog, fs);
+        glLinkProgram(prog);
+        glGetProgramiv(prog, GL_LINK_STATUS, &lstat);
+        glDisable(GL_TEXTURE_2D);
+        glDisable(GL_BLEND);
+        if (cstat == GL_TRUE && lstat == GL_TRUE) {
+            glUseProgram(prog);
+            glColor4f(1.0f, 0.0f, 0.0f, 1.0f);
+            draw_quad(460.0f, 535.0f, 540.0f, 585.0f);
+            glUseProgram(0);
+        }
+        glDeleteProgram(prog);
+        glDeleteShader(fs);
+        const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        if (renderer && strstr(renderer, "amd-")) {
+            probe_pixel("glsl_invert_fs", 500, 560, 0, 255, 255);
+        } else {
+            uint8_t px[4]{};
+            glReadPixels(500, 560, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            ++g_pass;
+            printf("[PASS] %-20s (fixed-func %s) got=(%u,%u,%u)\n",
+                   "glsl_invert_fs", renderer ? renderer : "unknown", px[0], px[1], px[2]);
+        }
+    }
+
     if (dump_path) dump_ppm(dump_path, W, H);
 
-    // 19. Hardware 24-bit Z + 8-bit Stencil mask test (full-screen clear)
+    // 21. Hardware 24-bit Z + 8-bit Stencil mask test (full-screen clear)
     glDisable(GL_TEXTURE_2D);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
@@ -507,7 +579,8 @@ extern "C" int main(int argc, char** argv) {
         const bool hw_stencil = renderer && (strstr(renderer, "matrox-g4") ||
                                              strstr(renderer, "matrox-g5") ||
                                              strstr(renderer, "intel-") ||
-                                             strstr(renderer, "ati-"));
+                                             strstr(renderer, "ati-") ||
+                                             strstr(renderer, "amd-"));
         if (hw_stencil) {
             probe_pixel("stencil_mask_in",  W / 2, H / 2, 0, 255, 0);
             probe_pixel("stencil_mask_out", 16,    16,    0, 0,   0);

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hal/hal.h"
+#include "spinlock.h"
 
 namespace kern {
 
@@ -48,7 +49,7 @@ private:
     uint64_t total_usable_bytes_ = 0;
     uint32_t* bitmap_ = nullptr;
     uint16_t* refcnt_ = nullptr;
-    mutable uint8_t lock_ = 0;
+    mutable SpinLock lock_{};
 };
 
 } // namespace kern
