@@ -264,15 +264,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             reply_buf[pos] = '\0';
             if (msg.shm_id != 0) {
                 char* base = shm_cache.map(ring, msg.shm_id);
-                if (base) {
+                has_reply = true;
+                reply_req_id = msg.req_id;
+                if (!base) {
+                    reply_status = static_cast<uint32_t>(abi::kErrInval);
+                } else {
                     char* dst = base + msg.shm_offset;
                     const size_t n = pos < msg.len ? pos : msg.len;
                     for (size_t i = 0; i < n; ++i) dst[i] = reply_buf[i];
                     if (n < msg.len) dst[n] = '\0';
+                    reply_status = static_cast<uint32_t>(n);
                 }
-                has_reply = true;
-                reply_req_id = msg.req_id;
-                reply_status = static_cast<uint32_t>(pos);
             } else {
                 has_reply = true;
                 reply_req_id = msg.req_id;
@@ -442,7 +444,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.req_id != 0) {
                 has_reply = true;
                 reply_req_id = msg.req_id;
-                reply_status = abi::kErrOk;
+                reply_status = static_cast<uint32_t>(msg.len);
             }
         } else if (msg.req_id != 0) {
             has_reply = true;

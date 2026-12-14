@@ -87,6 +87,78 @@ bool scsi_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
                            const_cast<char*>(in_buf), static_cast<uint32_t>(cnt) * 512u);
 }
 
+bool scsi_exec_sg_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
+                        const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir,
+                        const SgSeg* segs, size_t seg_count) {
+    for (int tries = 0; tries < 3; ++tries) {
+        uint8_t status = 0xFFu;
+        if (hba->exec_cdb_sg(hba, ring, target, lun, cdb, cdb_len, dir, segs, seg_count, &status) &&
+            status == kScsiStatusGood) {
+            return true;
+        }
+        if (status == kScsiStatusCheckCondition) {
+            // Clear Unit Attention via REQUEST SENSE (18 bytes) and retry
+            uint8_t sense_cdb[6] = {kScsiOpRequestSense, 0u, 0u, 0u, 18u, 0u};
+            uint8_t sense_buf[18]{};
+            uint8_t st2 = 0xFFu;
+            (void)hba->exec_cdb(hba, ring, target, lun, sense_cdb, 6u, ScsiDir::kIn, sense_buf, 18u, &st2);
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool scsi_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
+                       const SgSeg* segs, size_t seg_count) {
+    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    if (!d->hba || !d->hba->exec_cdb_sg || !segs || seg_count == 0u || seg_count > 16u ||
+        sector > 0xFFFFFFFFULL) {
+        return false;
+    }
+
+    const uint32_t max_bytes =
+        (d->hba->max_dma_bytes > 0u && d->hba->max_dma_bytes <= 65536u) ? d->hba->max_dma_bytes : 65536u;
+    uint32_t total_bytes = 0u;
+    for (size_t i = 0; i < seg_count; ++i) {
+        if (segs[i].phys_addr == 0u || segs[i].byte_len == 0u || segs[i].byte_len > max_bytes - total_bytes) {
+            return false;
+        }
+        total_bytes += segs[i].byte_len;
+    }
+    if (total_bytes < 512u || (total_bytes & 511u) != 0u) return false;
+    const uint16_t cnt = static_cast<uint16_t>(total_bytes >> 9);
+    if (cnt == 0u || cnt > 128u) return false;
+    if (d->sectors > 0 && (sector >= d->sectors || cnt > d->sectors - sector)) return false;
+
+    const uint32_t lba = static_cast<uint32_t>(sector);
+    uint8_t cdb[10] = {
+        is_write ? kScsiOpWrite10 : kScsiOpRead10, 0u,
+        static_cast<uint8_t>((lba >> 24) & 0xFFu),
+        static_cast<uint8_t>((lba >> 16) & 0xFFu),
+        static_cast<uint8_t>((lba >> 8) & 0xFFu),
+        static_cast<uint8_t>(lba & 0xFFu),
+        0u,
+        static_cast<uint8_t>((cnt >> 8) & 0xFFu),
+        static_cast<uint8_t>(cnt & 0xFFu),
+        0u,
+    };
+    return scsi_exec_sg_retry(d->hba, ring, d->target, d->lun, cdb, 10u,
+                              is_write ? ScsiDir::kOut : ScsiDir::kIn, segs, seg_count);
+}
+
+bool scsi_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
+    if (!reqs || count == 0u) return false;
+    bool all_ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        const SgSeg seg{reqs[i].phys_buf, reqs[i].byte_len};
+        if (!scsi_io_direct_sg(self, ring, reqs[i].is_write, reqs[i].sector, &seg, 1u)) {
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
 } // namespace
 
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
@@ -135,9 +207,14 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         d.lun               = 0u;
         d.block_size        = bsz;
         d.sectors           = sectors;
-        d.base.name         = hba->name;
-        d.base.read_sector  = scsi_read_sector;
-        d.base.write_sector = scsi_write_sector;
+        d.base.name          = hba->name;
+        d.base.max_dma_bytes = hba->max_dma_bytes;
+        d.base.read_sector   = scsi_read_sector;
+        d.base.write_sector  = scsi_write_sector;
+        if (hba->exec_cdb_sg != nullptr) {
+            d.base.io_direct_sg    = scsi_io_direct_sg;
+            d.base.io_direct_batch = scsi_io_direct_batch;
+        }
         return &d.base;
     }
     return nullptr;

@@ -111,9 +111,30 @@ struct VkDescriptorPool_T {
     bool active = false;
 };
 
+struct VkSampler_T {
+    bool                 active = false;
+    VkFilter             mag_filter = VK_FILTER_NEAREST;
+    VkFilter             min_filter = VK_FILTER_NEAREST;
+    VkSamplerAddressMode addr_u = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    VkSamplerAddressMode addr_v = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+};
+
+struct VkImageView_T {
+    bool     active = false;
+    VkImage  image = nullptr;
+    VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+};
+
+struct VkFramebuffer_T {
+    bool        active = false;
+    VkImageView color_view = nullptr;
+    uint32_t    width = 0u, height = 0u;
+};
+
 struct VkDescriptorSet_T {
-    bool    active = false;
-    VkImage bound_image = nullptr;
+    bool      active = false;
+    VkImage   bound_image = nullptr;
+    VkSampler bound_sampler = nullptr;
 };
 
 struct VkFence_T {
@@ -136,7 +157,8 @@ struct VkPipeline_T {
     RasterState       raster{};
     DepthStencilState depth{};
     FixedFuncKey      ff_key{};
-    bool              blend_en = false, blend_add = false;
+    bool              blend_en = false, blend_add = false, blend_mul = false, blend_mul2x = false;
+    bool              blend_srccol = false, blend_dsta = false, color_write_none = false;
     VkShaderModule    vs = nullptr;
     VkShaderModule    fs = nullptr;
 };
@@ -198,9 +220,14 @@ struct VkDevice_T {
     VkDescriptorPool_T      desc_pool{};
     VkDescriptorSet_T       desc_sets[4]{};
     VkFence_T               fences[4]{};
+    VkSampler_T             samplers[8]{};
+    VkImageView_T           views[8]{};
+    VkFramebuffer_T         fbs[4]{};
     uint32_t                next_gpu_shader_id = 1u;
 
+    uint32_t  active_rt_bo = 0u;
     uint32_t  bound_tex_gem = 0u;
+    VkSampler bound_sampler = nullptr;
     uint8_t   cs[3968]{};
     size_t    cs_pos = 0u;
     ScreenTri tri_batch[kMaxBatchTris]{};
@@ -288,7 +315,7 @@ void cs_push(VkDevice_T& d, uint32_t v) {
 
 void flush_tri_batch(VkDevice_T& d) {
     if (d.tri_count == 0u) return;
-    const uint32_t target = d.swapchain.bo[d.swapchain.cur_buf];
+    const uint32_t target = (d.active_rt_bo != 0u) ? d.active_rt_bo : d.swapchain.bo[d.swapchain.cur_buf];
     if (d.batch_tex && d.batch_tex_gem != 0u) {
         const size_t words = 4u + d.tri_count * 21u;
         cs_reserve(d, words * 4u);
@@ -674,6 +701,57 @@ void vkDestroyImage(VkDevice device, VkImage image) {
     image->active = false;
 }
 
+VkResult vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo, VkImageView* pView) {
+    if (!device || !pCreateInfo || !pView || !pCreateInfo->image) return VK_ERROR_INITIALIZATION_FAILED;
+    for (size_t i = 0u; i < 8u; ++i) {
+        if (!device->views[i].active) {
+            device->views[i] = VkImageView_T{true, pCreateInfo->image, pCreateInfo->format};
+            *pView = &device->views[i];
+            return VK_SUCCESS;
+        }
+    }
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+void vkDestroyImageView(VkDevice /*device*/, VkImageView view) {
+    if (view) *view = VkImageView_T{};
+}
+
+VkResult vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo, VkSampler* pSampler) {
+    if (!device || !pCreateInfo || !pSampler) return VK_ERROR_INITIALIZATION_FAILED;
+    for (size_t i = 0u; i < 8u; ++i) {
+        if (!device->samplers[i].active) {
+            device->samplers[i] = VkSampler_T{true, pCreateInfo->magFilter, pCreateInfo->minFilter,
+                                              pCreateInfo->addressModeU, pCreateInfo->addressModeV};
+            *pSampler = &device->samplers[i];
+            return VK_SUCCESS;
+        }
+    }
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+void vkDestroySampler(VkDevice /*device*/, VkSampler sampler) {
+    if (sampler) *sampler = VkSampler_T{};
+}
+
+VkResult vkCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* pCreateInfo, VkFramebuffer* pFramebuffer) {
+    if (!device || !pCreateInfo || !pFramebuffer || pCreateInfo->attachmentCount == 0u || !pCreateInfo->pAttachments) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    for (size_t i = 0u; i < 4u; ++i) {
+        if (!device->fbs[i].active) {
+            device->fbs[i] = VkFramebuffer_T{true, pCreateInfo->pAttachments[0], pCreateInfo->width, pCreateInfo->height};
+            *pFramebuffer = &device->fbs[i];
+            return VK_SUCCESS;
+        }
+    }
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+void vkDestroyFramebuffer(VkDevice /*device*/, VkFramebuffer framebuffer) {
+    if (framebuffer) *framebuffer = VkFramebuffer_T{};
+}
+
 VkResult vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo, VkShaderModule* pShaderModule) {
     if (!device || !pCreateInfo || !pCreateInfo->pCode || (pCreateInfo->codeSize & 3u) != 0u || !pShaderModule) {
         return VK_ERROR_INVALID_SHADER_NV;
@@ -823,6 +901,15 @@ VkResult vkCreateGraphicsPipelines(VkDevice device, uint32_t createInfoCount,
             slot->blend_en = (att.blendEnable == VK_TRUE);
             slot->blend_add = (att.srcColorBlendFactor == VK_BLEND_FACTOR_ONE &&
                                att.dstColorBlendFactor == VK_BLEND_FACTOR_ONE);
+            slot->blend_mul = (att.srcColorBlendFactor == VK_BLEND_FACTOR_DST_COLOR &&
+                               att.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO);
+            slot->blend_mul2x = (att.srcColorBlendFactor == VK_BLEND_FACTOR_DST_COLOR &&
+                                 att.dstColorBlendFactor == VK_BLEND_FACTOR_SRC_COLOR);
+            slot->blend_srccol = (att.srcColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR &&
+                                  att.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR);
+            slot->blend_dsta = (att.srcColorBlendFactor == VK_BLEND_FACTOR_DST_ALPHA &&
+                                att.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA);
+            slot->color_write_none = (att.colorWriteMask == 0u);
         }
 
         pPipelines[ci] = slot;
@@ -880,6 +967,7 @@ void vkCmdBeginRenderPass(VkCommandBuffer cmdBuf, const VkRenderPassBeginInfo* p
     c = RecordedCmd{};
     c.kind = CmdKind::kBeginRenderPass;
     c.ptr = pBeginInfo->renderPass;
+    c.ptr2 = pBeginInfo->framebuffer;
     c.u0 = pBeginInfo->clearValueCount;
     if (pBeginInfo->clearValueCount >= 1u && pBeginInfo->pClearValues) {
         c.f[0] = pBeginInfo->pClearValues[0].color.float32[0];
@@ -935,7 +1023,7 @@ VkResult vkAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocate
             if (!device->desc_sets[i].active) { slot = &device->desc_sets[i]; break; }
         }
         if (!slot) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        *slot = VkDescriptorSet_T{true, nullptr};
+        *slot = VkDescriptorSet_T{true, nullptr, nullptr};
         pSets[n] = slot;
     }
     return VK_SUCCESS;
@@ -946,6 +1034,7 @@ void vkUpdateDescriptorSets(VkDevice /*device*/, uint32_t writeCount, const VkWr
     for (uint32_t i = 0u; i < writeCount; ++i) {
         if (pWrites[i].dstSet && pWrites[i].dstSet->active && pWrites[i].pImageInfo) {
             pWrites[i].dstSet->bound_image = pWrites[i].pImageInfo->image;
+            pWrites[i].dstSet->bound_sampler = pWrites[i].pImageInfo->sampler;
         }
     }
 }
@@ -1096,9 +1185,34 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
         uint32_t fl = 0u;
         if (cur_pipe->depth.depth_test && d.swapchain.z_bo != 0u) fl |= abi::k3dStateDepthTest;
         if (cur_pipe->depth.depth_write && d.swapchain.z_bo != 0u) fl |= abi::k3dStateDepthWrite;
-        if (cur_pipe->blend_en) fl |= abi::k3dStateBlend;
-        if (cur_pipe->blend_en && cur_pipe->blend_add) fl |= abi::k3dStateBlendAdd;
+        switch (static_cast<VkCompareOp>(cur_pipe->depth.depth_func)) {
+            case VK_COMPARE_OP_LESS_OR_EQUAL:    fl |= abi::k3dStateDepthLeq; break;
+            case VK_COMPARE_OP_ALWAYS:           fl |= abi::k3dStateDepthAlways; break;
+            case VK_COMPARE_OP_GREATER_OR_EQUAL: fl |= abi::k3dStateDepthGeq; break;
+            case VK_COMPARE_OP_GREATER:          fl |= abi::k3dStateDepthGt; break;
+            case VK_COMPARE_OP_EQUAL:            fl |= abi::k3dStateDepthEq; break;
+            case VK_COMPARE_OP_NOT_EQUAL:        fl |= abi::k3dStateDepthNeq; break;
+            default: break;
+        }
+        if (cur_pipe->blend_en) {
+            fl |= abi::k3dStateBlend;
+            if (cur_pipe->blend_add)         fl |= abi::k3dStateBlendAdd;
+            else if (cur_pipe->blend_mul)    fl |= abi::k3dStateBlendMul;
+            else if (cur_pipe->blend_mul2x)  fl |= abi::k3dStateBlendMul2x;
+            else if (cur_pipe->blend_srccol) fl |= abi::k3dStateBlendSrcCol;
+            else if (cur_pipe->blend_dsta)   fl |= abi::k3dStateBlendDstA;
+        }
+        if (cur_pipe->color_write_none) fl |= abi::k3dStateNoColorWrite;
         if (scissor_en) fl |= abi::k3dStateScissor;
+        if (d.bound_sampler && d.bound_sampler->active) {
+            if (d.bound_sampler->min_filter == VK_FILTER_LINEAR || d.bound_sampler->mag_filter == VK_FILTER_LINEAR) {
+                fl |= abi::k3dStateTexFilterLin;
+            }
+            if (d.bound_sampler->addr_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)   fl |= abi::k3dStateTexClampU;
+            if (d.bound_sampler->addr_u == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT) fl |= abi::k3dStateTexMirrorU;
+            if (d.bound_sampler->addr_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)   fl |= abi::k3dStateTexClampV;
+            if (d.bound_sampler->addr_v == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT) fl |= abi::k3dStateTexMirrorV;
+        }
         cs_reserve(d, 12u);
         cs_push(d, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dSetState, 3u));
         cs_push(d, d.swapchain.z_bo);
@@ -1125,6 +1239,13 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                 case CmdKind::kBeginRenderPass: {
                     flush_tri_batch(d);
                     scissor_en = false;
+                    d.active_rt_bo = 0u;
+                    const auto* fb = static_cast<const VkFramebuffer_T*>(c.ptr2);
+                    if (fb && fb->active && fb->color_view && fb->color_view->active &&
+                        fb->color_view->image && fb->color_view->image->gem_handle != 0u) {
+                        d.active_rt_bo = fb->color_view->image->gem_handle;
+                    }
+                    const uint32_t rt_bo = (d.active_rt_bo != 0u) ? d.active_rt_bo : d.swapchain.bo[d.swapchain.cur_buf];
                     const uint32_t rgb = pack_rgba_u32(c.f[0], c.f[1], c.f[2]);
                     float z = c.f[3];
                     if (z < 0.0f) z = 0.0f;
@@ -1132,7 +1253,7 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                     const uint16_t z16 = static_cast<uint16_t>(z * 65535.0f + 0.5f);
                     cs_reserve(d, 12u);
                     cs_push(d, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
-                    cs_push(d, d.swapchain.bo[d.swapchain.cur_buf]);
+                    cs_push(d, rt_bo);
                     cs_push(d, rgb);
                     const auto* rp = static_cast<const VkRenderPass_T*>(c.ptr);
                     if (rp && rp->has_depth && d.swapchain.z_bo != 0u) {
@@ -1145,6 +1266,7 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                 }
                 case CmdKind::kEndRenderPass:
                     flush_tri_batch(d);
+                    d.active_rt_bo = 0u;
                     // Unbind user fragment shader at end of pass
                     cs_reserve(d, 12u);
                     cs_push(d, abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dBindShader, 3u));
@@ -1167,8 +1289,12 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                 case CmdKind::kBindDescriptorSet: {
                     flush_tri_batch(d);
                     const auto* ds = static_cast<const VkDescriptorSet_T*>(c.ptr);
-                    if (ds && ds->active && ds->bound_image && ds->bound_image->active) {
-                        d.bound_tex_gem = ds->bound_image->gem_handle;
+                    if (ds && ds->active) {
+                        if (ds->bound_image && ds->bound_image->active) {
+                            d.bound_tex_gem = ds->bound_image->gem_handle;
+                        }
+                        d.bound_sampler = ds->bound_sampler;
+                        emit_pipe_state();
                     }
                     break;
                 }
@@ -1203,15 +1329,27 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                     const uint32_t vcnt = c.u0, vfirst = c.u1;
                     const bool tex_en = cur_pipe->ff_key.has_tex0 && d.bound_tex_gem != 0u;
                     const uint32_t tgem = tex_en ? d.bound_tex_gem : 0u;
-                    for (uint32_t k = 0u; k + 2u < vcnt; k += 3u) {
-                        ClipVertex cv0 = fetch_vertex(base, cur_pipe->vlayout, vfirst + k, mvp);
-                        ClipVertex cv1 = fetch_vertex(base, cur_pipe->vlayout, vfirst + k + 1u, mvp);
-                        ClipVertex cv2 = fetch_vertex(base, cur_pipe->vlayout, vfirst + k + 2u, mvp);
+                    auto emit_tri_idx = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+                        ClipVertex cv0 = fetch_vertex(base, cur_pipe->vlayout, i0, mvp);
+                        ClipVertex cv1 = fetch_vertex(base, cur_pipe->vlayout, i1, mvp);
+                        ClipVertex cv2 = fetch_vertex(base, cur_pipe->vlayout, i2, mvp);
                         ScreenTri clipped[gpu::core::util::kMaxClippedTris]{};
                         const size_t n = gpu::core::util::clip_and_project_tri(
                             cv0, cv1, cv2, vp, cur_pipe->raster.cull, clipped);
-                        for (size_t t = 0u; t < n; ++t) {
-                            push_screen_tri(d, clipped[t], tex_en, tgem);
+                        for (size_t t = 0u; t < n; ++t) push_screen_tri(d, clipped[t], tex_en, tgem);
+                    };
+                    if (cur_pipe->topology == PrimitiveTopology::kTriangleStrip) {
+                        for (uint32_t k = 0u; k + 2u < vcnt; ++k) {
+                            if ((k & 1u) == 0u) emit_tri_idx(vfirst + k, vfirst + k + 1u, vfirst + k + 2u);
+                            else                emit_tri_idx(vfirst + k + 1u, vfirst + k, vfirst + k + 2u);
+                        }
+                    } else if (cur_pipe->topology == PrimitiveTopology::kTriangleFan) {
+                        for (uint32_t k = 1u; k + 1u < vcnt; ++k) {
+                            emit_tri_idx(vfirst, vfirst + k, vfirst + k + 1u);
+                        }
+                    } else {
+                        for (uint32_t k = 0u; k + 2u < vcnt; k += 3u) {
+                            emit_tri_idx(vfirst + k, vfirst + k + 1u, vfirst + k + 2u);
                         }
                     }
                     break;
@@ -1230,15 +1368,27 @@ VkResult vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* 
                             : static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(ibase)[ifirst + pos]);
                         return static_cast<uint32_t>(static_cast<int32_t>(raw) + voff);
                     };
-                    for (uint32_t k = 0u; k + 2u < icnt; k += 3u) {
-                        ClipVertex cv0 = fetch_vertex(vbase, cur_pipe->vlayout, rd_idx(k), mvp);
-                        ClipVertex cv1 = fetch_vertex(vbase, cur_pipe->vlayout, rd_idx(k + 1u), mvp);
-                        ClipVertex cv2 = fetch_vertex(vbase, cur_pipe->vlayout, rd_idx(k + 2u), mvp);
+                    auto emit_tri_idx = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+                        ClipVertex cv0 = fetch_vertex(vbase, cur_pipe->vlayout, i0, mvp);
+                        ClipVertex cv1 = fetch_vertex(vbase, cur_pipe->vlayout, i1, mvp);
+                        ClipVertex cv2 = fetch_vertex(vbase, cur_pipe->vlayout, i2, mvp);
                         ScreenTri clipped[gpu::core::util::kMaxClippedTris]{};
                         const size_t n = gpu::core::util::clip_and_project_tri(
                             cv0, cv1, cv2, vp, cur_pipe->raster.cull, clipped);
-                        for (size_t t = 0u; t < n; ++t) {
-                            push_screen_tri(d, clipped[t], tex_en, tgem);
+                        for (size_t t = 0u; t < n; ++t) push_screen_tri(d, clipped[t], tex_en, tgem);
+                    };
+                    if (cur_pipe->topology == PrimitiveTopology::kTriangleStrip) {
+                        for (uint32_t k = 0u; k + 2u < icnt; ++k) {
+                            if ((k & 1u) == 0u) emit_tri_idx(rd_idx(k), rd_idx(k + 1u), rd_idx(k + 2u));
+                            else                emit_tri_idx(rd_idx(k + 1u), rd_idx(k), rd_idx(k + 2u));
+                        }
+                    } else if (cur_pipe->topology == PrimitiveTopology::kTriangleFan) {
+                        for (uint32_t k = 1u; k + 1u < icnt; ++k) {
+                            emit_tri_idx(rd_idx(0u), rd_idx(k), rd_idx(k + 1u));
+                        }
+                    } else {
+                        for (uint32_t k = 0u; k + 2u < icnt; k += 3u) {
+                            emit_tri_idx(rd_idx(k), rd_idx(k + 1u), rd_idx(k + 2u));
                         }
                     }
                     break;

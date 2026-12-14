@@ -24,17 +24,24 @@ constexpr uintptr_t kLsiSist1   = 0x43;
 constexpr uintptr_t kLsiStime0  = 0x48;
 constexpr uintptr_t kLsiRespid0 = 0x4C;
 
+constexpr size_t kLsiMaxSg = 16u;
+
 struct LsiDmaMem {
-    uint32_t script[64];    // 0x0000..0x00FF (up to 32 SCRIPTS instructions)
-    uint8_t  msg_out[4];    // 0x0100
-    uint8_t  msg_in[4];     // 0x0104
-    uint8_t  status[4];     // 0x0108
-    uint8_t  pad1[4];       // 0x010C
-    uint8_t  cdb[16];       // 0x0110..0x011F
-    uint8_t  pad2[3808];    // align data to 4096
+    uint32_t script[128];   // 0x0000..0x01FF (up to 64 SCRIPTS instructions)
+    uint8_t  msg_out[4];    // 0x0200
+    uint8_t  msg_in[4];     // 0x0204
+    uint8_t  status[4];     // 0x0208
+    uint8_t  pad1[4];       // 0x020C
+    uint8_t  cdb[16];       // 0x0210..0x021F
+    uint8_t  pad2[3552];    // align data to 4096
     uint8_t  data[4096];    // 0x1000..0x1FFF
 };
 static_assert(sizeof(LsiDmaMem) == 8192);
+static_assert(offsetof(LsiDmaMem, msg_out) == 0x0200u);
+static_assert(offsetof(LsiDmaMem, msg_in) == 0x0204u);
+static_assert(offsetof(LsiDmaMem, status) == 0x0208u);
+static_assert(offsetof(LsiDmaMem, cdb) == 0x0210u);
+static_assert(offsetof(LsiDmaMem, data) == 0x1000u);
 
 struct LsiHba {
     ScsiHba    base;
@@ -66,26 +73,33 @@ void lsi_reset(uintptr_t mmio) {
     (void)r8(mmio, kLsiDstat);
 }
 
-bool lsi_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
-                  const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir,
-                  void* buf, uint32_t buf_len, uint8_t* out_status) {
+bool lsi_exec_cdb_sg(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
+                     const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir,
+                     const SgSeg* segs, size_t seg_count, uint8_t* out_status) {
     auto* d = reinterpret_cast<LsiHba*>(hba);
-    if (!cdb || cdb_len == 0u || cdb_len > 16u || buf_len > sizeof(d->dma->data)) return false;
+    if (!cdb || cdb_len == 0u || cdb_len > 16u) return false;
+    const bool has_data = (dir != ScsiDir::kNone && seg_count > 0u);
+    if (has_data) {
+        if (!segs || seg_count > kLsiMaxSg) return false;
+        for (size_t i = 0; i < seg_count; ++i) {
+            if (segs[i].phys_addr == 0u || segs[i].byte_len == 0u || segs[i].byte_len > 0x00FFFFFFu) {
+                return false;
+            }
+            if (segs[i].phys_addr > 0xFFFFFFFFULL - static_cast<uint64_t>(segs[i].byte_len)) {
+                return false; // 53C8xx SCRIPTS uses 32-bit DMA addresses
+            }
+        }
+    }
 
-    const uint32_t msg_out_pa = d->dma_pa + 0x0100u;
-    const uint32_t msg_in_pa  = d->dma_pa + 0x0104u;
-    const uint32_t status_pa  = d->dma_pa + 0x0108u;
-    const uint32_t cdb_pa     = d->dma_pa + 0x0110u;
-    const uint32_t data_pa    = d->dma_pa + 0x1000u;
+    const uint32_t msg_out_pa = d->dma_pa + static_cast<uint32_t>(offsetof(LsiDmaMem, msg_out));
+    const uint32_t msg_in_pa  = d->dma_pa + static_cast<uint32_t>(offsetof(LsiDmaMem, msg_in));
+    const uint32_t status_pa  = d->dma_pa + static_cast<uint32_t>(offsetof(LsiDmaMem, status));
+    const uint32_t cdb_pa     = d->dma_pa + static_cast<uint32_t>(offsetof(LsiDmaMem, cdb));
 
     d->dma->msg_out[0] = static_cast<uint8_t>(0xC0u | (lun & 0x07u)); // IDENTIFY + allow disconnect
     d->dma->msg_in[0]  = 0xFFu;
     d->dma->status[0]  = 0xFFu;
     for (uint8_t i = 0; i < cdb_len; ++i) d->dma->cdb[i] = cdb[i];
-    if (dir == ScsiDir::kOut && buf && buf_len > 0u) {
-        const auto* src = static_cast<const uint8_t*>(buf);
-        for (uint32_t i = 0; i < buf_len; ++i) d->dma->data[i] = src[i];
-    }
 
     // Build phase-driven SCRIPTS program (handles synchronous and async Disconnect/Reselect I/O)
     size_t pc = 0;
@@ -98,12 +112,11 @@ bool lsi_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
     auto cur_pa = [&]() -> uint32_t { return d->dma_pa + static_cast<uint32_t>(pc * 4u); };
     auto patch  = [&](size_t idx, uint32_t addr) { d->dma->script[idx + 1u] = abi::cpu_to_le32(addr); };
 
-    const uint32_t err_off = 60u; // script[60..61] = INT 0xFF
+    const uint32_t err_off = 124u; // script[124..125] = INT 0xFF
     const uint32_t err_pa  = d->dma_pa + err_off * 4u;
     d->dma->script[err_off]      = abi::cpu_to_le32(0x98080000u);
     d->dma->script[err_off + 1u] = abi::cpu_to_le32(0x000000FFu);
 
-    const bool has_data = (dir != ScsiDir::kNone && buf && buf_len > 0u);
     const uint32_t data_ph = (dir == ScsiDir::kIn) ? 0x01u : 0x00u;
 
     // 1. Select target, send IDENTIFY, send CDB
@@ -119,10 +132,13 @@ bool lsi_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
     const size_t j_msgi = emit(0x870B0000u, 0u);                    // JUMP @do_msgin,  WHEN MSG_IN
     emit(0x98080000u, 0x000000FEu);                                 // INT 0xFE (unexpected phase)
 
-    // 3. Data phase
+    // 3. Data phase (chained scatter-gather MOVE instructions)
     if (has_data) {
         patch(j_data, cur_pa());
-        emit((data_ph << 24) | (buf_len & 0x00FFFFFFu), data_pa);   // MOVE buf_len, data, WHEN DATA
+        for (size_t i = 0; i < seg_count; ++i) {
+            emit((data_ph << 24) | (segs[i].byte_len & 0x00FFFFFFu),
+                 static_cast<uint32_t>(segs[i].phys_addr)); // MOVE seg_len, seg_pa, WHEN DATA
+        }
         emit(0x80080000u, loop_pa);                                 // JUMP @loop
     }
 
@@ -187,12 +203,35 @@ bool lsi_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
     blk_mb();
     const uint8_t scsi_st = *reinterpret_cast<const volatile uint8_t*>(&d->dma->status[0]);
     if (out_status) *out_status = scsi_st;
+    return (scsi_st == kScsiStatusGood);
+}
+
+bool lsi_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
+                  const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir,
+                  void* buf, uint32_t buf_len, uint8_t* out_status) {
+    auto* d = reinterpret_cast<LsiHba*>(hba);
+    if (!cdb || cdb_len == 0u || cdb_len > 16u || buf_len > sizeof(d->dma->data)) return false;
+
+    if (dir == ScsiDir::kOut && buf && buf_len > 0u) {
+        const auto* src = static_cast<const uint8_t*>(buf);
+        for (uint32_t i = 0; i < buf_len; ++i) d->dma->data[i] = src[i];
+    }
+
+    bool ok = false;
+    if (dir == ScsiDir::kNone || !buf || buf_len == 0u) {
+        ok = lsi_exec_cdb_sg(hba, ring, target, lun, cdb, cdb_len, ScsiDir::kNone, nullptr, 0u, out_status);
+    } else {
+        const SgSeg seg{static_cast<uint64_t>(d->dma_pa) + offsetof(LsiDmaMem, data), buf_len};
+        ok = lsi_exec_cdb_sg(hba, ring, target, lun, cdb, cdb_len, dir, &seg, 1u, out_status);
+    }
+    if (!ok) return false;
+
     if (dir == ScsiDir::kIn && buf && buf_len > 0u) {
         auto* dst = static_cast<uint8_t*>(buf);
         const auto* src = reinterpret_cast<const volatile uint8_t*>(d->dma->data);
         for (uint32_t i = 0; i < buf_len; ++i) dst[i] = src[i];
     }
-    return (scsi_st == kScsiStatusGood);
+    return true;
 }
 
 } // namespace
@@ -219,10 +258,12 @@ BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     lsi_reset(d.mmio);
 
-    d.base.name        = "lsi53c8xx";
-    d.base.max_targets = 8u;
-    d.base.host_id     = 7u;
-    d.base.exec_cdb    = lsi_exec_cdb;
+    d.base.name          = "lsi53c8xx";
+    d.base.max_targets   = 8u;
+    d.base.host_id       = 7u;
+    d.base.max_dma_bytes = 65536u;
+    d.base.exec_cdb      = lsi_exec_cdb;
+    d.base.exec_cdb_sg   = lsi_exec_cdb_sg;
     return attach_scsi_disk(&d.base, ring);
 }
 

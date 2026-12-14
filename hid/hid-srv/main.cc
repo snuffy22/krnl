@@ -156,7 +156,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if (ep == ep_kbd && buf) {
+            if (msg.shm_id == 0 || !shm) {
+                reply_code = abi::kErrInval;
+            } else if (ep == ep_kbd && buf) {
                 const size_t n = state.kbd.pop_bytes(buf, msg.len);
                 if (n == 0) {
                     for (size_t i = 0; i < msg.len; ++i) buf[i] = 0;

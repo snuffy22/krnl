@@ -7,15 +7,11 @@
 namespace kern {
 
 void Pmm::lock() const {
-    while (__atomic_test_and_set(&lock_, __ATOMIC_ACQUIRE)) {
-#if defined(__x86_64__) || defined(__i386__)
-        asm volatile("pause");
-#endif
-    }
+    lock_.lock();
 }
 
 void Pmm::unlock() const {
-    __atomic_clear(&lock_, __ATOMIC_RELEASE);
+    lock_.unlock();
 }
 
 bool Pmm::is_free(size_t idx) const {
@@ -38,7 +34,7 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     total_usable_bytes_ = 0;
     bitmap_ = nullptr;
     refcnt_ = nullptr;
-    lock_ = 0;
+    lock_.reset();
 
     // Pass 1: discover usable physical address span.
     bool found = false;

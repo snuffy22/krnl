@@ -45,9 +45,10 @@ constexpr uint64_t kTxdEop          = 1ULL << 30;
 constexpr uint64_t kRxdOwn          = 1ULL << 31;
 
 constexpr uint32_t kRingEntries     = 32u; // Hardware minimum GEM ring size (code 0 = 32)
-constexpr uint32_t kRxActiveSlots   = 8u;  // 8 packet buffers (8 * 1536 = 12288 bytes)
+constexpr uint32_t kRxActiveSlots   = 8u;  // 8 RX packet buffers (8 * 1536 = 12288 bytes)
+constexpr uint32_t kTxBufSlots      = 8u;  // 8 TX packet buffers (8 * 1536 = 12288 bytes)
 constexpr uint32_t kRxBufStride     = 1536u;
-constexpr uint32_t kTxBufOff        = 0x3000u;
+constexpr uint32_t kTxBufStride     = 1536u;
 
 struct alignas(16) GemDesc {
     uint64_t status_word;
@@ -64,6 +65,8 @@ struct SungemNic {
     uint64_t rx_ring_pa = 0;
     volatile uint8_t* pkt_buf = nullptr;
     uint64_t pkt_pa = 0;
+    uint8_t* tx_buf = nullptr;
+    uint64_t tx_pa = 0;
     uint32_t tx_cur = 0;
     uint32_t rx_cur = 0;
 };
@@ -86,24 +89,28 @@ void sungem_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, 
     auto* d = reinterpret_cast<SungemNic*>(self);
     if (!frame || len == 0 || len > 1518u) return;
 
+    const uint32_t slot = d->tx_cur & (kRingEntries - 1u);
+    uint32_t in_flight = (slot - (r32(d->mmio, kTxDmaComp) & (kRingEntries - 1u))) & (kRingEntries - 1u);
+    for (uint32_t spin = 0; spin < 200000u && in_flight >= kTxBufSlots; ++spin) {
+        nic_mb();
+        in_flight = (slot - (r32(d->mmio, kTxDmaComp) & (kRingEntries - 1u))) & (kRingEntries - 1u);
+    }
+    if (in_flight >= kTxBufSlots) return;
+
     const size_t tx_len = (len < 60u) ? 60u : len;
-    volatile uint8_t* dst = d->pkt_buf + kTxBufOff;
-    for (size_t i = 0; i < len; ++i) dst[i] = frame[i];
+    const uint32_t buf_idx = slot & (kTxBufSlots - 1u);
+    uint8_t* dst = d->tx_buf + static_cast<size_t>(buf_idx) * kTxBufStride;
+    nic_fast_copy(dst, frame, len);
     for (size_t i = len; i < tx_len; ++i) dst[i] = 0;
 
-    const uint32_t slot = d->tx_cur % kRingEntries;
-    const uint32_t next = (slot + 1u) % kRingEntries;
-    d->tx_ring[slot].buffer      = abi::cpu_to_le64(d->pkt_pa + kTxBufOff);
+    const uint32_t next = (slot + 1u) & (kRingEntries - 1u);
+    d->tx_ring[slot].buffer      = abi::cpu_to_le64(d->tx_pa + static_cast<uint64_t>(buf_idx) * kTxBufStride);
     d->tx_ring[slot].status_word = abi::cpu_to_le64(static_cast<uint64_t>(tx_len) | kTxdSop | kTxdEop);
     nic_mb();
 
     d->tx_cur = next;
     w32(d->mmio, kTxDmaKick, next);
     nic_mb();
-
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        if ((r32(d->mmio, kTxDmaComp) % kRingEntries) == next) break;
-    }
 }
 
 bool sungem_rx_has_pending(const NicDev* self) {
@@ -164,12 +171,14 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if ((r32(mmio, kGregSwRst) & 0x03u) == 0u) break;
     }
 
-    // 3. Allocate contiguous DMA buffers: 4 KiB descriptor rings (TX + RX) + 16 KiB packet pool.
+    // 3. Allocate contiguous DMA buffers: 4 KiB descriptor rings + 16 KiB RX pool + 16 KiB TX pool.
     const uintptr_t desc_va = nic_dma_va_base();
     const uintptr_t pkt_va  = desc_va + 0x2000u;
-    uint64_t desc_pa = 0, pkt_pa = 0;
+    const uintptr_t tx_va   = desc_va + 0x6000u;
+    uint64_t desc_pa = 0, pkt_pa = 0, tx_pa = 0;
     if (!nic_alloc_dma(ring, desc_va, 4096u, &desc_pa)) return nullptr;
     if (!nic_alloc_dma(ring, pkt_va, 16384u, &pkt_pa)) return nullptr;
+    if (!nic_alloc_dma(ring, tx_va, 16384u, &tx_pa)) return nullptr;
 
     g_sungem = SungemNic{};
     g_sungem.mmio = mmio;
@@ -179,9 +188,12 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     g_sungem.rx_ring_pa = desc_pa + 1024u;
     g_sungem.pkt_buf = reinterpret_cast<volatile uint8_t*>(pkt_va);
     g_sungem.pkt_pa = pkt_pa;
+    g_sungem.tx_buf = reinterpret_cast<uint8_t*>(tx_va);
+    g_sungem.tx_pa = tx_pa;
 
     for (size_t i = 0; i < 4096u; ++i) reinterpret_cast<volatile uint8_t*>(desc_va)[i] = 0;
     for (size_t i = 0; i < 16384u; ++i) g_sungem.pkt_buf[i] = 0;
+    for (size_t i = 0; i < 16384u; ++i) g_sungem.tx_buf[i] = 0;
 
     if ((a0 | a1 | a2) != 0u) {
         g_sungem.base.mac[0] = static_cast<uint8_t>((a2 >> 8) & 0xFFu);

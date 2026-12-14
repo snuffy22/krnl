@@ -184,7 +184,7 @@ struct Fat32Fs {
         sq.flags = abi::kSqeFlagShm;
         sq.aux[0] = shm_id;
         sq.offset = static_cast<uint32_t>(slot) * 512u;
-        sq.aux[1] = sec;
+        sq.aux[1] = static_cast<uint64_t>(sec) << 9;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
         if (r < 0) return false;
@@ -925,7 +925,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = abi::kErrBadFd;
             } else {
                 char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
-                if (msg.shm_id != 0 && !dst) {
+                if (!dst) {
                     reply_status = abi::kErrInval;
                 } else {
                     const OpenFid& f = g_fids[fid - 1];

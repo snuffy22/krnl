@@ -15,8 +15,12 @@ struct NicDev {
     uint8_t mac[6]{};
     uint32_t irq_id = 0;
     uint32_t irq_wakeups = 0;
+    uint32_t irq_timeouts = 0;
     uint32_t rx_reposted = 0;
+    uint32_t rx_overflows = 0;
+    uint32_t rx_ring_size = 16;
     bool needs_rx_poll_sleep = false;
+    bool irq_wait_broken = false;
 
     void (*tx_frame)(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) = nullptr;
     bool (*tx_frame_direct)(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t len) = nullptr;
@@ -45,13 +49,60 @@ inline bool nic_alloc_dma(abi::IoRing& ring, uintptr_t va, uint32_t len, uint64_
 
 inline void nic_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+inline void nic_fast_copy(void* dst, const void* src, size_t n) {
+    auto* d = reinterpret_cast<uint8_t*>(dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 7u) == 0u) {
+        auto* d64 = reinterpret_cast<uint64_t*>(d);
+        const auto* s64 = reinterpret_cast<const uint64_t*>(s);
+        size_t w = n >> 3;
+        while (w >= 4u) {
+            d64[0] = s64[0];
+            d64[1] = s64[1];
+            d64[2] = s64[2];
+            d64[3] = s64[3];
+            d64 += 4;
+            s64 += 4;
+            w -= 4u;
+        }
+        while (w > 0u) {
+            *d64++ = *s64++;
+            --w;
+        }
+        d = reinterpret_cast<uint8_t*>(d64);
+        s = reinterpret_cast<const uint8_t*>(s64);
+        n &= 7u;
+    }
+    while (n > 0u) {
+        *d++ = *s++;
+        --n;
+    }
+}
+
 inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
     if (!nic || nic->irq_id == 0) return;
+    if (nic->rx_has_pending && nic->rx_has_pending(nic)) return;
+    if (nic->irq_wait_broken) {
+        // IRQ delivery unavailable on this board: bounded yield poll instead of 20 ms timeout stall.
+        for (uint32_t i = 0; i < 4096u; ++i) {
+            if (nic->rx_has_pending && nic->rx_has_pending(nic)) return;
+        }
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 109));
+        nic_mb();
+        return;
+    }
     // Bounded 20 ms IRQ wait so missed/shared/masked IRQs can never deadlock net-srv.
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 20u, 108));
-    ++nic->irq_wakeups;
+    const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, nic->irq_id, 0, 0, 20u, 108));
+    if (r > 0) {
+        ++nic->irq_wakeups;
+    } else if (r == 0) {
+        ++nic->irq_timeouts;
+        if (nic->irq_wakeups == 0u && nic->irq_timeouts >= 2u) {
+            // IRQ line is not delivering wakeups on this board: switch to low-latency poll.
+            nic->irq_wait_broken = true;
+        }
+    }
     if (nic->ack_irq) nic->ack_irq(nic);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, nic->irq_id, 0, 0, 0, 109));
     nic_mb();
 }
 

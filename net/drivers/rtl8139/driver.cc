@@ -46,12 +46,13 @@ constexpr uint32_t kTxStride      = 2048u; // 4 * 2048 = 8192 bytes
 struct Rtl8139Nic {
     NicDev base{};
     uintptr_t mmio = 0;
-    volatile uint8_t* rx_buf = nullptr; // 12 KiB (8192 + 16 + 1500 + pad)
+    uint8_t* rx_buf = nullptr; // 12 KiB (8192 + 16 + 1500 + pad)
     uint64_t rx_pa = 0;
-    volatile uint8_t* tx_buf = nullptr; // 8 KiB (4 * 2048)
+    uint8_t* tx_buf = nullptr; // 8 KiB (4 * 2048)
     uint64_t tx_pa = 0;
     uint16_t rx_off = 0;
     uint32_t tx_cur = 0;
+    bool     tx_in_flight[4]{};
     uint8_t  rx_copy[1600]{};
 };
 
@@ -86,11 +87,22 @@ void rtl8139_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame,
     auto* d = reinterpret_cast<Rtl8139Nic*>(self);
     if (!frame || len == 0 || len > 1518) return;
     const uint32_t slot = d->tx_cur & 3u;
-    d->tx_cur = (slot + 1u) & 3u;
+
+    if (d->tx_in_flight[slot]) {
+        bool ready = false;
+        for (uint32_t spin = 0; spin < 200000u; ++spin) {
+            const uint32_t tsd = r32(d->mmio, kRegTsd0 + slot * 4u);
+            if ((tsd & ((1u << 15) | (1u << 13))) != 0u) { // TOK or OWN
+                ready = true;
+                break;
+            }
+        }
+        if (!ready) return;
+    }
 
     const size_t tx_len = (len < 60u) ? 60u : len;
-    volatile uint8_t* dst = d->tx_buf + slot * kTxStride;
-    for (size_t i = 0; i < len; ++i) dst[i] = frame[i];
+    uint8_t* dst = d->tx_buf + slot * kTxStride;
+    nic_fast_copy(dst, frame, len);
     for (size_t i = len; i < tx_len; ++i) dst[i] = 0;
     nic_mb();
 
@@ -100,10 +112,8 @@ void rtl8139_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame,
     w32(d->mmio, kRegTsd0 + slot * 4u, static_cast<uint32_t>(tx_len & 0x1FFFu));
     nic_mb();
 
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        const uint32_t tsd = r32(d->mmio, kRegTsd0 + slot * 4u);
-        if ((tsd & ((1u << 15) | (1u << 13))) != 0) break; // TOK or OWN
-    }
+    d->tx_in_flight[slot] = true;
+    d->tx_cur = (slot + 1u) & 3u;
 }
 
 bool rtl8139_rx_has_pending(const NicDev* self) {
@@ -133,9 +143,8 @@ bool rtl8139_rx_pop(NicDev* self, const volatile uint8_t** frame_out,
 
     const uint32_t payload_len = (pkt_len >= 4u) ? (pkt_len - 4u) : 0u; // strip 4-byte FCS
     const uint32_t copy_len = (payload_len <= sizeof(d->rx_copy)) ? payload_len : static_cast<uint32_t>(sizeof(d->rx_copy));
-    for (uint32_t i = 0; i < copy_len; ++i) {
-        d->rx_copy[i] = d->rx_buf[(off + 4u + i) % (kRxRingBytes + 1536u)];
-    }
+    // RCR WRAP bit guarantees contiguous packet bytes up to kRxRingBytes + 1500.
+    nic_fast_copy(d->rx_copy, d->rx_buf + off + 4u, copy_len);
     *frame_out = d->rx_copy;
     *len_out = copy_len;
     *token_out = next_off;
@@ -173,9 +182,9 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     g_rtl8139 = Rtl8139Nic{};
     g_rtl8139.mmio = mmio;
-    g_rtl8139.rx_buf = reinterpret_cast<volatile uint8_t*>(rx_va);
+    g_rtl8139.rx_buf = reinterpret_cast<uint8_t*>(rx_va);
     g_rtl8139.rx_pa = rx_pa;
-    g_rtl8139.tx_buf = reinterpret_cast<volatile uint8_t*>(tx_va);
+    g_rtl8139.tx_buf = reinterpret_cast<uint8_t*>(tx_va);
     g_rtl8139.tx_pa = tx_pa;
     g_rtl8139.rx_off = 0;
     g_rtl8139.tx_cur = 0;
@@ -205,6 +214,7 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     nic_mb();
 
     g_rtl8139.base.name = "rtl8139";
+    g_rtl8139.base.rx_ring_size = kRxRingBytes / 1536u;
     g_rtl8139.base.irq_id = pinfo.irq;
     g_rtl8139.base.needs_rx_poll_sleep = true;
     g_rtl8139.base.tx_frame = rtl8139_tx_frame;

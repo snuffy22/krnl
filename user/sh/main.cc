@@ -2546,7 +2546,7 @@ static const char* g_ctl_path = "/dev/consctl";
             rd.flags = abi::kSqeFlagShm;
             rd.aux[0] = shm_id;
             rd.offset = 2560;
-            rd.aux[1] = 2; // ext2 superblock sector 2 (offset 1024 inside partition)
+            rd.aux[1] = 1024u; // ext2 superblock at byte offset 1024 (sector 2) inside partition
             int32_t pn = ring_call_retry(ring, rd);
             usr::close(ring, p2);
             // Verify ext2 magic 0xEF53 at offset 56 of superblock.

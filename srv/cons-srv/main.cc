@@ -461,10 +461,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         }
                         reply_status = static_cast<uint32_t>(n);
-                    } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
+                    } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                         char* dst = client_page;
-                        size_t got = 0;
-                        if (dst) {
+                        if (msg.shm_id == 0 || !dst) {
+                            reply_status = static_cast<uint32_t>(abi::kErrInval);
+                        } else {
+                            size_t got = 0;
                             if (role == 0) { // master read <- slave TX (s2m)
                                 while (got < msg.len && pty.s2m_h != pty.s2m_t) {
                                     dst[msg.shm_offset + got] = pty.s2m[pty.s2m_h % kRxCap];
@@ -504,8 +506,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 for (size_t i = 0; i < got; ++i) dst[msg.shm_offset + i] = st[i];
                             }
                             if (got < msg.len) dst[msg.shm_offset + got] = '\0';
+                            reply_status = static_cast<uint32_t>(got);
                         }
-                        reply_status = static_cast<uint32_t>(got);
                     }
                 }
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
@@ -528,9 +530,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                         const char* src = client_page ? client_page + msg.shm_offset : msg.data;
                         size_t n = msg.len;
+                        if (!client_page && n > sizeof(msg.data)) {
+                            n = sizeof(msg.data);
+                        }
                         if (n > 7 && src[0] == 'i' && src[1] == 'n' && src[2] == 'j' &&
                             src[3] == 'e' && src[4] == 'c' && src[5] == 't' && src[6] == ' ') {
                             for (size_t i = 7; i < n; ++i) push_rx_char(u, src[i]);
+                            reply_status = static_cast<uint32_t>(n);
                         } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
                                    src[3] == 'o' && src[4] == 'n') {
                             u.raw = true;
@@ -542,12 +548,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else if (n >= 5 && src[0] == 'c' && src[1] == 't' && src[2] == 'r' &&
                                    src[3] == 'l' && src[4] == 'c') {
                             send_sigint(u);
+                            reply_status = static_cast<uint32_t>(n);
                         } else if (n > 3 && src[0] == 'f' && src[1] == 'g' && src[2] == ' ') {
                             uint32_t pid = 0;
                             for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
                                 pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
                             }
                             u.fg_pid = pid;
+                            reply_status = static_cast<uint32_t>(n);
                         } else if (n > 5 && src[0] == 'b' && src[1] == 'a' && src[2] == 'u' &&
                                    src[3] == 'd' && src[4] == ' ') {
                             uint32_t b = 0;
@@ -558,6 +566,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 u.baud = b;
                                 hw_configure_uart(u.dev, u.baud, u.data_bits, u.stop_bits, u.parity, u.dtr, u.rts);
                             }
+                            reply_status = static_cast<uint32_t>(n);
                         } else if (n >= 7 && src[0] == 'f' && src[1] == 'm' && src[2] == 't' && src[3] == ' ') {
                             // e.g. "fmt 8n1", "fmt 7e1", "fmt 8o2"
                             const char db = src[4], pa = src[5], sb = src[6];
@@ -569,12 +578,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 u.stop_bits = static_cast<uint8_t>(sb - '0');
                                 hw_configure_uart(u.dev, u.baud, u.data_bits, u.stop_bits, u.parity, u.dtr, u.rts);
                             }
+                            reply_status = static_cast<uint32_t>(n);
                         } else if (n >= 5 && src[0] == 'd' && src[1] == 't' && src[2] == 'r' && src[3] == ' ') {
                             u.dtr = (src[4] != '0');
                             hw_configure_uart(u.dev, u.baud, u.data_bits, u.stop_bits, u.parity, u.dtr, u.rts);
+                            reply_status = static_cast<uint32_t>(n);
                         } else if (n >= 5 && src[0] == 'r' && src[1] == 't' && src[2] == 's' && src[3] == ' ') {
                             u.rts = (src[4] != '0');
                             hw_configure_uart(u.dev, u.baud, u.data_bits, u.stop_bits, u.parity, u.dtr, u.rts);
+                            reply_status = static_cast<uint32_t>(n);
                         } else if (ctl_u == 0 && n >= 5 && src[0] == 'c' && src[1] == 'o' && src[2] == 'm' &&
                                    src[3] == ' ' && src[4] >= '1' && src[4] <= '4') {
                             const uint32_t cidx = static_cast<uint32_t>(src[4] - '1');
@@ -583,10 +595,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 u.dev.irq = kComIrqs[cidx];
                                 hw_configure_uart(u.dev, u.baud, u.data_bits, u.stop_bits, u.parity, u.dtr, u.rts);
                             }
+                            reply_status = static_cast<uint32_t>(n);
                         }
-                    } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
+                    } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                         char* base = client_page;
-                        if (base) {
+                        if (msg.shm_id == 0 || !base) {
+                            reply_status = static_cast<uint32_t>(abi::kErrInval);
+                        } else {
                             char st[96];
                             size_t pos = 0;
                             pos = usr::append_str(st, pos, u.raw ? "mode=raw fg=" : "mode=cooked fg=");
@@ -623,36 +638,36 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                     if (msg.file_offset > 0) {
                         reply_status = 0u;
-                    } else if (msg.shm_id != 0 && msg.shm_offset <= 4096u && msg.len <= 4096u - msg.shm_offset) {
+                    } else if (msg.shm_id == 0 || !client_page || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
+                        reply_status = static_cast<uint32_t>(abi::kErrInval);
+                    } else {
                         char* base = client_page;
-                        if (base) {
-                            char st[128];
-                            size_t pos = 0;
-                            const uint8_t sr = parport::status(lp0);
-                            pos = usr::append_str(st, pos, "port=0x");
-                            static constexpr char kHex[] = "0123456789abcdef";
-                            st[pos++] = kHex[(lp0.io_base >> 8) & 0xFu];
-                            st[pos++] = kHex[(lp0.io_base >> 4) & 0xFu];
-                            st[pos++] = kHex[lp0.io_base & 0xFu];
-                            pos = usr::append_str(st, pos, " present=");
-                            pos = usr::append_uint(st, pos, lp0.present ? 1u : 0u);
-                            pos = usr::append_str(st, pos, " status=0x");
-                            st[pos++] = kHex[(sr >> 4) & 0xFu];
-                            st[pos++] = kHex[sr & 0xFu];
-                            pos = usr::append_str(st, pos, " busy=");
-                            pos = usr::append_uint(st, pos, (sr & parport::kStatNotBusy) ? 0u : 1u);
-                            pos = usr::append_str(st, pos, " paperout=");
-                            pos = usr::append_uint(st, pos, (sr & parport::kStatPaperOut) ? 1u : 0u);
-                            pos = usr::append_str(st, pos, " select=");
-                            pos = usr::append_uint(st, pos, (sr & parport::kStatSelect) ? 1u : 0u);
-                            pos = usr::append_str(st, pos, " tx=");
-                            pos = usr::append_uint(st, pos, lp0.tx_bytes);
-                            st[pos++] = '\n';
-                            const size_t n = pos < msg.len ? pos : msg.len;
-                            for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[i];
-                            if (n < msg.len) base[msg.shm_offset + n] = '\0';
-                            reply_status = static_cast<uint32_t>(n);
-                        }
+                        char st[128];
+                        size_t pos = 0;
+                        const uint8_t sr = parport::status(lp0);
+                        pos = usr::append_str(st, pos, "port=0x");
+                        static constexpr char kHex[] = "0123456789abcdef";
+                        st[pos++] = kHex[(lp0.io_base >> 8) & 0xFu];
+                        st[pos++] = kHex[(lp0.io_base >> 4) & 0xFu];
+                        st[pos++] = kHex[lp0.io_base & 0xFu];
+                        pos = usr::append_str(st, pos, " present=");
+                        pos = usr::append_uint(st, pos, lp0.present ? 1u : 0u);
+                        pos = usr::append_str(st, pos, " status=0x");
+                        st[pos++] = kHex[(sr >> 4) & 0xFu];
+                        st[pos++] = kHex[sr & 0xFu];
+                        pos = usr::append_str(st, pos, " busy=");
+                        pos = usr::append_uint(st, pos, (sr & parport::kStatNotBusy) ? 0u : 1u);
+                        pos = usr::append_str(st, pos, " paperout=");
+                        pos = usr::append_uint(st, pos, (sr & parport::kStatPaperOut) ? 1u : 0u);
+                        pos = usr::append_str(st, pos, " select=");
+                        pos = usr::append_uint(st, pos, (sr & parport::kStatSelect) ? 1u : 0u);
+                        pos = usr::append_str(st, pos, " tx=");
+                        pos = usr::append_uint(st, pos, lp0.tx_bytes);
+                        st[pos++] = '\n';
+                        const size_t n = pos < msg.len ? pos : msg.len;
+                        for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[i];
+                        if (n < msg.len) base[msg.shm_offset + n] = '\0';
+                        reply_status = static_cast<uint32_t>(n);
                     }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     const char* src = client_page ? client_page + msg.shm_offset : msg.data;
@@ -698,20 +713,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             UartPort& u = uarts[data_u];
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-                drain_uart_rx(u);
-                if (data_u == 0 && msg.file_offset == 1 && !rx_has_line(u)) {
-                    // Bounded interactive wait: avoid blocking indefinitely in kIrqWait so
-                    // concurrent console/PTY/consctl IPCs never deadlock if UART IRQ is silent.
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5u, 108));
+                if (msg.shm_id == 0 || !client_page || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
+                    reply_status = static_cast<uint32_t>(abi::kErrInval);
+                } else {
                     drain_uart_rx(u);
-                    if (irq_ok == 0) {
-                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, u.dev.irq, 0, 0, 0, 109));
+                    if (data_u == 0 && msg.file_offset == 1 && !rx_has_line(u)) {
+                        // Bounded interactive wait: avoid blocking indefinitely in kIrqWait so
+                        // concurrent console/PTY/consctl IPCs never deadlock if UART IRQ is silent.
+                        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 5u, 108));
+                        drain_uart_rx(u);
+                        if (irq_ok == 0) {
+                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, u.dev.irq, 0, 0, 0, 109));
+                        }
                     }
-                }
-                size_t got = 0;
-                if (msg.shm_id != 0 && msg.shm_offset <= 4096u && msg.len <= 4096u - msg.shm_offset && rx_has_line(u)) {
+                    size_t got = 0;
                     char* base = client_page;
-                    if (base) {
+                    if (rx_has_line(u)) {
                         while (got < msg.len && u.rx_h != u.rx_t) {
                             const char c = u.rx[u.rx_h % kRxCap];
                             ++u.rx_h;
@@ -722,12 +739,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (got < msg.len) {
                             base[msg.shm_offset + got] = '\0';
                         }
+                    } else if (msg.len > 0) {
+                        base[msg.shm_offset] = '\0';
                     }
-                } else if (msg.shm_id != 0 && msg.shm_offset <= 4096u && msg.len <= 4096u - msg.shm_offset) {
-                    char* base = client_page;
-                    if (base && msg.len > 0) base[msg.shm_offset] = '\0';
+                    reply_status = static_cast<uint32_t>(got);
                 }
-                reply_status = static_cast<uint32_t>(got);
             } else {
                 const char* src = client_page ? client_page + msg.shm_offset : msg.data;
                 size_t n = msg.len;

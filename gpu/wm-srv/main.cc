@@ -73,6 +73,8 @@ size_t append_hex6(char* out, size_t pos, uint32_t rgb) {
 
 struct Window {
     bool     used = false;
+    uint32_t owner_pid = 0;
+    uint16_t owner_uid = 0;
     uint32_t x = 40, y = 40, w = 320, h = 200;
     uint32_t title_rgb = 0x2B4C7Eu;
     uint32_t bg_rgb = 0x10141Eu;
@@ -190,11 +192,21 @@ struct WmState {
         ++redraws;
     }
 
-    int32_t create_window(abi::IoRing& ring, const char* title, size_t tlen) {
+    bool can_control(uint32_t id, uint32_t client_pid, uint16_t client_uid) const {
+        if (id >= kMaxWins || !wins[id].used) return false;
+        if (client_uid == 0u) return true;
+        return wins[id].owner_pid != 0u && wins[id].owner_pid == client_pid &&
+               wins[id].owner_uid == client_uid;
+    }
+
+    int32_t create_window(abi::IoRing& ring, const char* title, size_t tlen,
+                          uint32_t owner_pid, uint16_t owner_uid) {
         for (size_t i = 0; i < kMaxWins; ++i) {
             if (!wins[i].used) {
                 wins[i] = Window{};
                 wins[i].used = true;
+                wins[i].owner_pid = owner_pid;
+                wins[i].owner_uid = owner_uid;
                 wins[i].x = 24u + static_cast<uint32_t>(i) * 44u;
                 wins[i].y = 36u + static_cast<uint32_t>(i) * 32u;
                 wins[i].w = (width > 360u) ? 320u : (width - 48u);
@@ -269,7 +281,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     // Create default terminal window and render initial desktop
-    wm.create_window(ring, "krnl-term", 9);
+    wm.create_window(ring, "krnl-term", 9, 0u, 0u);
 
     static constexpr char kWmPath[] = "/dev/wmctl";
     const int32_t ep_wm = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
@@ -289,60 +301,87 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             continue;
         }
         int32_t code = abi::kErrOk;
-        char* shm = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+        char* shm = nullptr;
+        if (msg.shm_id != 0) {
+            shm = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+            if (!shm) {
+                has_reply = true;
+                reply_req_id = msg.req_id;
+                reply_status = static_cast<uint32_t>(abi::kErrInval);
+                continue;
+            }
+        } else if (msg.len > sizeof(msg.data)) {
+            msg.len = sizeof(msg.data);
+        }
         char* buf = shm ? (shm + msg.shm_offset) : msg.data;
 
-        if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && buf) {
-            char out[160]{};
-            size_t p = usr::append_str(out, 0, "wm=ready res=");
-            p = usr::append_uint(out, p, wm.width); out[p++] = 'x';
-            p = usr::append_uint(out, p, wm.height);
-            p = usr::append_str(out, p, " wins=");
-            p = usr::append_uint(out, p, wm.win_count);
-            p = usr::append_str(out, p, " focused=");
-            p = usr::append_uint(out, p, wm.focused >= 0 ? static_cast<uint32_t>(wm.focused) : 0u);
-            p = usr::append_str(out, p, " cursor=");
-            p = usr::append_str(out, p, wm.hw_cursor ? "hw" : "sw");
-            p = usr::append_str(out, p, " pos=");
-            p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_x)); out[p++] = ',';
-            p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_y));
-            p = usr::append_str(out, p, " redraws=");
-            p = usr::append_uint(out, p, wm.redraws);
-            out[p++] = '\n';
-            const size_t n = (p < msg.len) ? p : msg.len;
-            for (size_t i = 0; i < n; ++i) buf[i] = out[i];
-            if (n < msg.len) buf[n] = '\0';
-            code = static_cast<int32_t>(n);
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+            if (!shm) {
+                code = abi::kErrInval;
+            } else {
+                char out[160]{};
+                size_t p = usr::append_str(out, 0, "wm=ready res=");
+                p = usr::append_uint(out, p, wm.width); out[p++] = 'x';
+                p = usr::append_uint(out, p, wm.height);
+                p = usr::append_str(out, p, " wins=");
+                p = usr::append_uint(out, p, wm.win_count);
+                p = usr::append_str(out, p, " focused=");
+                p = usr::append_uint(out, p, wm.focused >= 0 ? static_cast<uint32_t>(wm.focused) : 0u);
+                p = usr::append_str(out, p, " cursor=");
+                p = usr::append_str(out, p, wm.hw_cursor ? "hw" : "sw");
+                p = usr::append_str(out, p, " pos=");
+                p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_x)); out[p++] = ',';
+                p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_y));
+                p = usr::append_str(out, p, " redraws=");
+                p = usr::append_uint(out, p, wm.redraws);
+                out[p++] = '\n';
+                const size_t n = (p < msg.len) ? p : msg.len;
+                for (size_t i = 0; i < n; ++i) buf[i] = out[i];
+                if (n < msg.len) buf[n] = '\0';
+                code = static_cast<int32_t>(n);
+            }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) && buf && msg.len > 0) {
             size_t len = msg.len;
             while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) --len;
             if (starts_with(buf, len, "new ")) {
-                wm.create_window(ring, buf + 4, len - 4);
+                wm.create_window(ring, buf + 4, len - 4, msg.client_id, msg.client_uid);
                 code = static_cast<int32_t>(msg.len);
             } else if (starts_with(buf, len, "move ")) {
                 size_t pos = 5;
                 const uint32_t id = parse_dec(buf, len, &pos);
                 const uint32_t x  = parse_dec(buf, len, &pos);
                 const uint32_t y  = parse_dec(buf, len, &pos);
-                if (id < kMaxWins && wm.wins[id].used) {
+                if (id >= kMaxWins || !wm.wins[id].used) {
+                    code = abi::kErrInval;
+                } else if (!wm.can_control(id, msg.client_id, msg.client_uid)) {
+                    code = abi::kErrPerm;
+                } else {
                     wm.wins[id].x = x;
                     wm.wins[id].y = y;
                     wm.composite(ring);
+                    code = static_cast<int32_t>(msg.len);
                 }
-                code = static_cast<int32_t>(msg.len);
             } else if (starts_with(buf, len, "focus ")) {
                 size_t pos = 6;
                 const uint32_t id = parse_dec(buf, len, &pos);
-                if (id < kMaxWins && wm.wins[id].used) {
+                if (id >= kMaxWins || !wm.wins[id].used) {
+                    code = abi::kErrInval;
+                } else if (!wm.can_control(id, msg.client_id, msg.client_uid)) {
+                    code = abi::kErrPerm;
+                } else {
                     wm.focused = static_cast<int32_t>(id);
                     wm.composite(ring);
+                    code = static_cast<int32_t>(msg.len);
                 }
-                code = static_cast<int32_t>(msg.len);
             } else if (starts_with(buf, len, "print ")) {
                 size_t pos = 6;
                 const uint32_t id = parse_dec(buf, len, &pos);
                 if (pos < len && buf[pos] == ' ') ++pos;
-                if (id < kMaxWins && wm.wins[id].used) {
+                if (id >= kMaxWins || !wm.wins[id].used) {
+                    code = abi::kErrInval;
+                } else if (!wm.can_control(id, msg.client_id, msg.client_uid)) {
+                    code = abi::kErrPerm;
+                } else {
                     Window& w = wm.wins[id];
                     for (size_t i = pos; i < len && w.text_len + 2 < sizeof(w.text); ++i) {
                         w.text[w.text_len++] = buf[i];
@@ -350,8 +389,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (w.text_len + 1 < sizeof(w.text)) w.text[w.text_len++] = '\n';
                     w.text[w.text_len] = '\0';
                     wm.composite(ring);
+                    code = static_cast<int32_t>(msg.len);
                 }
-                code = static_cast<int32_t>(msg.len);
             } else if (starts_with(buf, len, "cursor ")) {
                 size_t pos = 7;
                 wm.cur_x = static_cast<int32_t>(parse_dec(buf, len, &pos));

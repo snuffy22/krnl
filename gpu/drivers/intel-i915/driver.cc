@@ -1629,7 +1629,7 @@ bool i915_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch
 
     const bool fog = d->fog_enabled;
     const uint32_t vtx_dwords = fog ? 6u : 5u;
-    if (!i915_ring_wait_space(d, 96u + 3u * vtx_dwords)) return false;
+    if (!i915_ring_wait_space(d, 192u + 3u * vtx_dwords)) return false;
 
     i915_emit_3d_pipeline(d, dst_vram_off, pitch_px, z_vram_off, z_write,
                           0u, fog, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
@@ -1689,7 +1689,7 @@ bool i915_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
         const uint32_t batch = (tri_count - done > max_tris_per_chunk) ? max_tris_per_chunk : (tri_count - done);
         const uint32_t vtx_total_dw = batch * 3u * vtx_dwords;
         const uint32_t resets_before = d->ring_reset_count;
-        if (!i915_ring_wait_space(d, 112u + vtx_total_dw)) return false;
+        if (!i915_ring_wait_space(d, 192u + vtx_total_dw)) return false;
 
         if (done == 0u || d->ring_reset_count != resets_before) {
             i915_emit_3d_pipeline(d, dst_vram_off, pitch_px, z_vram_off, z_write,
@@ -1742,7 +1742,7 @@ bool i915_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pit
         const uint32_t batch = (tri_count - done > max_tris_per_chunk) ? max_tris_per_chunk : (tri_count - done);
         const uint32_t vtx_total_dw = batch * 3u * vtx_dwords;
         const uint32_t resets_before = d->ring_reset_count;
-        if (!i915_ring_wait_space(d, 128u + vtx_total_dw)) return false;
+        if (!i915_ring_wait_space(d, 192u + vtx_total_dw)) return false;
 
         if (done == 0u || d->ring_reset_count != resets_before) {
             i915_emit_3d_pipeline(d, dst_vram_off, pitch_px, z_vram_off, z_write,
@@ -1792,7 +1792,7 @@ bool i915_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
         const uint32_t batch = (tri_count - done > max_tris_per_chunk) ? max_tris_per_chunk : (tri_count - done);
         const uint32_t vtx_total_dw = batch * 3u * vtx_dwords;
         const uint32_t resets_before = d->ring_reset_count;
-        if (!i915_ring_wait_space(d, 112u + vtx_total_dw)) return false;
+        if (!i915_ring_wait_space(d, 192u + vtx_total_dw)) return false;
 
         if (done == 0u || d->ring_reset_count != resets_before) {
             i915_emit_3d_pipeline(d, dst_vram_off, pitch_px, z_vram_off, z_write,
@@ -1833,7 +1833,7 @@ bool i915_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t p
         const uint32_t batch = (tri_count - done > max_tris_per_chunk) ? max_tris_per_chunk : (tri_count - done);
         const uint32_t vtx_total_dw = batch * 3u * vtx_dwords;
         const uint32_t resets_before = d->ring_reset_count;
-        if (!i915_ring_wait_space(d, 128u + vtx_total_dw)) return false;
+        if (!i915_ring_wait_space(d, 192u + vtx_total_dw)) return false;
 
         if (done == 0u || d->ring_reset_count != resets_before) {
             i915_emit_3d_pipeline(d, dst_vram_off, pitch_px, z_vram_off, z_write,

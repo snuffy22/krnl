@@ -2472,7 +2472,12 @@ bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
     int32_t fd = -1;
     for (const char* p : kPaths) {
         int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::p9_open(ring, p, abi::kOpenRead);
+        for (uint32_t tries = 0; tries < 256u && r == abi::kErrAgain; ++tries) {
+            r = usr::p9_open(ring, p, abi::kOpenRead);
+            if (r == abi::kErrAgain) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 138));
+            }
+        }
         if (r >= 0) { fd = r; break; }
     }
     if (fd < 0) { m->base.hw_warp_info = 2u; return false; }
@@ -2501,7 +2506,12 @@ bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
         rd.offset = 0;
         rd.aux[1] = fw_len;
         int32_t rr = abi::kErrAgain;
-        while (rr == abi::kErrAgain) rr = usr::ring_call(ring, rd);
+        for (uint32_t tries = 0; tries < 256u && rr == abi::kErrAgain; ++tries) {
+            rr = usr::ring_call(ring, rd);
+            if (rr == abi::kErrAgain) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 139));
+            }
+        }
         if (rr <= 0) break;
         const size_t got = (static_cast<size_t>(rr) < ch) ? static_cast<size_t>(rr) : ch;
         for (size_t i = 0; i < got; ++i) fw_buf[fw_len + i] = sbuf[i];
@@ -2608,6 +2618,31 @@ bool mga_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
     return true;
 }
 
+size_t mga_probe_vram_bytes(volatile uint32_t* fb, size_t max_bytes) {
+    if (!fb || max_bytes <= 2u * 1024u * 1024u) return max_bytes;
+    constexpr uint32_t kPat0 = 0xA55A5678u;
+    constexpr uint32_t kPatP = 0x55AA1234u;
+    size_t detected = 2u * 1024u * 1024u;
+    for (size_t probe = 2u * 1024u * 1024u; probe < max_bytes; probe <<= 1) {
+        const size_t idx = probe >> 2;
+        const uint32_t orig0 = fb[0];
+        const uint32_t origP = fb[idx];
+        fb[0] = kPat0;
+        fb[idx] = kPatP;
+        mga_mb();
+        const uint32_t v0 = fb[0];
+        const uint32_t vP = fb[idx];
+        fb[idx] = origP;
+        fb[0] = orig0;
+        mga_mb();
+        if (vP != kPatP || v0 != kPat0) {
+            return probe;
+        }
+        detected = probe << 1;
+    }
+    return (detected < max_bytes) ? detected : max_bytes;
+}
+
 } // namespace
 
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -2650,8 +2685,13 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    const size_t mapped_vram = (pinfo.bar0_size != 0 && pinfo.bar0_size < 32u * 1024u * 1024u)
-        ? static_cast<size_t>(pinfo.bar0_size) : (32u * 1024u * 1024u);
+    const size_t chip_max_vram = mga_is_storm(&m) ? (8u * 1024u * 1024u)
+                               : (m.chipset == MgaChipset::kG200) ? (16u * 1024u * 1024u)
+                               : (32u * 1024u * 1024u);
+    const size_t bar_vram = (pinfo.bar0_size != 0 && pinfo.bar0_size < chip_max_vram)
+        ? static_cast<size_t>(pinfo.bar0_size) : chip_max_vram;
+    auto* fb_ptr = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
+    const size_t mapped_vram = mga_probe_vram_bytes(fb_ptr, bar_vram);
 
     m.base.hw_present         = true;
     m.base.hw_2d_accel        = true;
@@ -2659,7 +2699,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.base.hw_tex16           = !mga_is_storm(&m);
     m.base.hw_stencil         = mga_is_g400(&m);
     m.base.hw_cursor          = true;
-    m.base.pixels             = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.mmio_va));
+    m.base.pixels             = fb_ptr;
     m.base.vram_bytes         = mapped_vram;
     m.base.hw_fill_rect       = mga_hw_fill_rect;
     m.base.hw_blit_2d         = mga_hw_blit_2d;

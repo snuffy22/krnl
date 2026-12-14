@@ -12,15 +12,79 @@ inline void mb() { blk::blk_mb(); }
 
 uintptr_t shm_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
+#if defined(__mips__)
+    return 0x00000010002C0000ULL;
 #else
-    return 0x10120000U;
+    return 0x0000001000400000ULL;
+#endif
+#else
+#if defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
+    return 0x102C0000U;
+#else
+    return 0x10400000U;
+#endif
 #endif
 }
 
 constexpr size_t kMaxMappedShm = 64;
+constexpr size_t kMaxShmPages = 16;
+#if defined(__mips__) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
+constexpr uintptr_t kShmSlotStride = 0x20000u; // 128 KiB per SHM slot (fits 4 MiB user VA window)
+#else
 constexpr uintptr_t kShmSlotStride = 0x40000u; // 256 KiB per SHM slot (supports multi-page client SHMs)
+#endif
 uintptr_t g_shm_va[kMaxMappedShm];
+uint64_t  g_shm_pa[kMaxMappedShm][kMaxShmPages];
+uint8_t   g_shm_npages[kMaxMappedShm];
+
+inline void fast_copy(void* dst, const void* src, size_t n) {
+    auto* d = reinterpret_cast<uint8_t*>(dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 7u) == 0) {
+        auto* d64 = reinterpret_cast<uint64_t*>(d);
+        const auto* s64 = reinterpret_cast<const uint64_t*>(s);
+        size_t w = n >> 3;
+        while (w >= 4) {
+            d64[0] = s64[0];
+            d64[1] = s64[1];
+            d64[2] = s64[2];
+            d64[3] = s64[3];
+            d64 += 4;
+            s64 += 4;
+            w -= 4;
+        }
+        while (w > 0) {
+            *d64++ = *s64++;
+            --w;
+        }
+        d = reinterpret_cast<uint8_t*>(d64);
+        s = reinterpret_cast<const uint8_t*>(s64);
+        n &= 7u;
+    }
+    while (n > 0) {
+        *d++ = *s++;
+        --n;
+    }
+}
+
+bool resolve_client_shm_pages(abi::IoRing& ring, uint32_t shm_id, uint32_t need_pages) {
+    if (shm_id == 0 || shm_id >= kMaxMappedShm || need_pages == 0 || need_pages > kMaxShmPages) {
+        return false;
+    }
+    while (g_shm_npages[shm_id] < need_pages) {
+        const uint32_t p = g_shm_npages[shm_id];
+        uint64_t pa = 0;
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, shm_id, 0, 4096u, 1u, 201);
+        sqe.offset = static_cast<uint64_t>(p) * 4096u;
+        sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+        if (usr::ring_call(ring, sqe) != 0 || pa == 0) {
+            return false;
+        }
+        g_shm_pa[shm_id][p] = pa;
+        g_shm_npages[shm_id] = static_cast<uint8_t>(p + 1u);
+    }
+    return true;
+}
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     if (shm_id == 0 || shm_id >= kMaxMappedShm) return nullptr;
@@ -266,7 +330,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     struct CacheSlot {
         bool     valid = false;
         bool     dirty = false;
-        uint32_t lba = 0;
+        uint64_t lba = 0;
         uint32_t tick = 0;
         uint8_t  data[512]{};
     };
@@ -280,7 +344,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uint32_t cache_evictions = 0;
     uint32_t cache_dma_multi = 0;
 
-    // Allocate a 4 KiB contiguous DMA bounce page for single-doorbell multi-sector (up to 8 sectors) DMA
+    // Allocate up to 64 KiB contiguous DMA bounce buffer for single-doorbell multi-sector DMA
     uintptr_t cache_dma_va =
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
         0x0000001000180000ULL;
@@ -288,25 +352,52 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         0x10180000U;
 #endif
     uint64_t cache_dma_pa = 0;
+    uint32_t cache_dma_bytes = 0;
     if (dev && dev->io_direct_batch) {
-        abi::Sqe dsqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, cache_dma_va, 4096u, 0, 108);
+        const uint32_t want_bytes = (dev->max_dma_bytes >= 65536u) ? 65536u : 4096u;
+        abi::Sqe dsqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, cache_dma_va, want_bytes, 0, 108);
         dsqe.aux[0] = reinterpret_cast<uintptr_t>(&cache_dma_pa);
-        if (usr::ring_call(ring, dsqe) != 0) cache_dma_pa = 0;
+        if (usr::ring_call(ring, dsqe) == 0 && cache_dma_pa != 0) {
+            cache_dma_bytes = want_bytes;
+        } else if (want_bytes > 4096u) {
+            cache_dma_pa = 0;
+            dsqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, cache_dma_va, 4096u, 0, 108);
+            dsqe.aux[0] = reinterpret_cast<uintptr_t>(&cache_dma_pa);
+            if (usr::ring_call(ring, dsqe) == 0 && cache_dma_pa != 0) {
+                cache_dma_bytes = 4096u;
+            } else {
+                cache_dma_pa = 0;
+            }
+        } else {
+            cache_dma_pa = 0;
+        }
     }
 
-    auto hw_write_raw = [&](uint32_t sec, const void* src, uint32_t bytes) -> bool {
+    auto hw_write_raw = [&](uint64_t sec, const void* src, uint32_t bytes) -> bool {
         mb();
         const uint32_t nsec = (bytes + 511u) / 512u;
         const auto* s = reinterpret_cast<const uint8_t*>(src);
-        if (dev && dev->io_direct_batch && cache_dma_pa != 0 && (bytes & 511u) == 0 && bytes <= 4096u) {
+        if (dev && dev->io_direct_batch && cache_dma_pa != 0 && cache_dma_bytes >= 512u &&
+            (bytes & 511u) == 0 && bytes > 0) {
+            uint32_t max_chunk = cache_dma_bytes;
+            if (dev->max_dma_bytes >= 512u && dev->max_dma_bytes < max_chunk) {
+                max_chunk = dev->max_dma_bytes & ~511u;
+            }
             auto* b = reinterpret_cast<uint8_t*>(cache_dma_va);
-            for (uint32_t i = 0; i < bytes; ++i) b[i] = s[i];
-            blk::DirectReq req{true, sec, cache_dma_pa, bytes, 0};
-            mb();
-            const bool ok = dev->io_direct_batch(dev, ring, &req, 1);
-            mb();
-            if (ok && nsec > 1u) ++cache_dma_multi;
-            return ok;
+            uint32_t off = 0;
+            while (off < bytes) {
+                const uint32_t rem = bytes - off;
+                const uint32_t chunk = (rem > max_chunk) ? max_chunk : rem;
+                fast_copy(b, s + off, chunk);
+                blk::DirectReq req{true, sec + (off / 512u), cache_dma_pa, chunk, 0};
+                mb();
+                const bool ok = dev->io_direct_batch(dev, ring, &req, 1);
+                mb();
+                if (!ok) return false;
+                if (chunk > 512u) ++cache_dma_multi;
+                off += chunk;
+            }
+            return true;
         } else if (dev) {
             for (uint32_t i = 0; i < nsec; ++i) {
                 const uint32_t chunk = (bytes - i * 512u > 512u) ? 512u : (bytes - i * 512u);
@@ -318,27 +409,40 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (ramdisk && sec >= kRamdiskBaseSec &&
                    sec - kRamdiskBaseSec <= kRamdiskSectors &&
                    nsec <= kRamdiskSectors - (sec - kRamdiskBaseSec)) {
-            uint8_t* slot = ramdisk + (sec - kRamdiskBaseSec) * 512u;
+            uint8_t* slot = ramdisk + static_cast<size_t>(sec - kRamdiskBaseSec) * 512u;
             for (size_t i = 0; i < bytes; ++i) slot[i] = s[i];
             return true;
         }
         return ramdisk != nullptr;
     };
-    auto hw_read_raw = [&](uint32_t sec, void* dst, uint32_t bytes) -> bool {
+    auto hw_read_raw = [&](uint64_t sec, void* dst, uint32_t bytes) -> bool {
         const uint32_t nsec = (bytes + 511u) / 512u;
         auto* d = reinterpret_cast<uint8_t*>(dst);
         bool ok = true;
-        if (dev && dev->io_direct_batch && cache_dma_pa != 0 && (bytes & 511u) == 0 && bytes <= 4096u) {
-            blk::DirectReq req{false, sec, cache_dma_pa, bytes, 0};
-            mb();
-            ok = dev->io_direct_batch(dev, ring, &req, 1);
-            mb();
-            if (ok) {
-                const auto* b = reinterpret_cast<const uint8_t*>(cache_dma_va);
-                for (uint32_t i = 0; i < bytes; ++i) d[i] = b[i];
-                if (nsec > 1u) ++cache_dma_multi;
-            } else {
-                for (uint32_t i = 0; i < bytes; ++i) d[i] = 0;
+        if (dev && dev->io_direct_batch && cache_dma_pa != 0 && cache_dma_bytes >= 512u &&
+            (bytes & 511u) == 0 && bytes > 0) {
+            uint32_t max_chunk = cache_dma_bytes;
+            if (dev->max_dma_bytes >= 512u && dev->max_dma_bytes < max_chunk) {
+                max_chunk = dev->max_dma_bytes & ~511u;
+            }
+            const auto* b = reinterpret_cast<const uint8_t*>(cache_dma_va);
+            uint32_t off = 0;
+            while (off < bytes) {
+                const uint32_t rem = bytes - off;
+                const uint32_t chunk = (rem > max_chunk) ? max_chunk : rem;
+                blk::DirectReq req{false, sec + (off / 512u), cache_dma_pa, chunk, 0};
+                mb();
+                if (dev->io_direct_batch(dev, ring, &req, 1)) {
+                    mb();
+                    fast_copy(d + off, b, chunk);
+                    if (chunk > 512u) ++cache_dma_multi;
+                } else {
+                    mb();
+                    for (uint32_t i = off; i < bytes; ++i) d[i] = 0;
+                    ok = false;
+                    break;
+                }
+                off += chunk;
             }
         } else if (dev) {
             for (uint32_t i = 0; i < nsec; ++i) {
@@ -351,7 +455,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (ramdisk && sec >= kRamdiskBaseSec &&
                    sec - kRamdiskBaseSec <= kRamdiskSectors &&
                    nsec <= kRamdiskSectors - (sec - kRamdiskBaseSec)) {
-            const uint8_t* slot = ramdisk + (sec - kRamdiskBaseSec) * 512u;
+            const uint8_t* slot = ramdisk + static_cast<size_t>(sec - kRamdiskBaseSec) * 512u;
             for (size_t i = 0; i < bytes; ++i) d[i] = slot[i];
         } else {
             for (size_t i = 0; i < bytes; ++i) d[i] = 0;
@@ -360,7 +464,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         mb();
         return ok;
     };
-    auto cache_find = [&](uint32_t lba) -> int32_t {
+    auto cache_find = [&](uint64_t lba) -> int32_t {
         for (size_t i = 0; i < kCacheSlots; ++i) {
             if (g_cache[i].valid && g_cache[i].lba == lba) return static_cast<int32_t>(i);
         }
@@ -371,7 +475,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (size_t iter = 0; iter < kCacheSlots; ++iter) {
             // Find lowest dirty LBA
             int32_t best = -1;
-            uint32_t best_lba = 0xFFFFFFFFu;
+            uint64_t best_lba = 0xFFFFFFFFFFFFFFFFULL;
             for (size_t i = 0; i < kCacheSlots; ++i) {
                 if (g_cache[i].valid && g_cache[i].dirty && (best < 0 || g_cache[i].lba < best_lba)) {
                     best_lba = g_cache[i].lba;
@@ -381,10 +485,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (best < 0) break;
             // Coalesce up to 8 contiguous dirty sectors (4 KiB) into one DMA write
             uint32_t run = 0;
-            while (run < 8u && best_lba <= 0xFFFFFFFFu - run) {
+            while (run < 8u && best_lba <= 0xFFFFFFFFFFFFFFFFULL - run) {
                 const int32_t idx = cache_find(best_lba + run);
                 if (idx < 0 || !g_cache[idx].dirty) break;
-                for (size_t b = 0; b < 512u; ++b) wbatch[run * 512u + b] = g_cache[idx].data[b];
+                fast_copy(wbatch + run * 512u, g_cache[idx].data, 512u);
                 g_cache[idx].dirty = false;
                 if (cache_dirty > 0) --cache_dirty;
                 ++run;
@@ -394,7 +498,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             ++cache_flushes;
         }
     };
-    auto cache_alloc_slot = [&](uint32_t lba) -> size_t {
+    auto cache_alloc_slot = [&](uint64_t lba) -> size_t {
         for (size_t i = 0; i < kCacheSlots; ++i) {
             if (!g_cache[i].valid) {
                 g_cache[i].valid = true;
@@ -486,7 +590,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     cache_flush_all();
                     reply_code = static_cast<int32_t>(msg.len);
-                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+                    reply_code = abi::kErrOk;
+                } else {
                     reply_code = abi::kErrInval;
                 }
             } else if (cur_ep == ep_parts) {
@@ -522,21 +628,30 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         reply_code = abi::kErrInval;
                     }
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+                    reply_code = abi::kErrOk;
+                } else {
+                    reply_code = abi::kErrInval;
                 }
             } else if (ep_disk1 >= 0 && cur_ep == ep_disk1 && dev1) {
-                if (msg.shm_id != 0 && msg.len > 0 && msg.len <= 16384u &&
-                    msg.shm_offset <= 262144u && msg.len <= 262144u - msg.shm_offset) {
+                const bool is_r = (msg.op == static_cast<uint32_t>(abi::OpCode::kRead));
+                const bool is_w = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
+                if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+                    reply_code = abi::kErrOk;
+                } else if ((is_r || is_w) && msg.shm_id != 0 && msg.len > 0 && msg.len <= 65536u &&
+                    msg.shm_offset <= 262144u && msg.len <= 262144u - msg.shm_offset &&
+                    (msg.file_offset & 511u) == 0) {
                     char* dst = map_client_shm(ring, msg.shm_id);
                     if (dst) {
+                        const uint64_t lba_start = msg.file_offset >> 9;
                         const uint32_t nsecs = (msg.len + 511u) / 512u;
-                        const bool is_w = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
                         char* ptr = dst + msg.shm_offset;
                         bool io_ok = true;
                         for (uint32_t s = 0; s < nsecs; ++s) {
                             const uint32_t ch = (msg.len - s * 512u > 512u) ? 512u : (msg.len - s * 512u);
                             const bool step_ok = is_w
-                                ? dev1->write_sector(dev1, ring, msg.file_offset + s, ptr + s * 512u, ch)
-                                : dev1->read_sector(dev1, ring, msg.file_offset + s, ptr + s * 512u, ch);
+                                ? dev1->write_sector(dev1, ring, lba_start + s, ptr + s * 512u, ch)
+                                : dev1->read_sector(dev1, ring, lba_start + s, ptr + s * 512u, ch);
                             if (!step_ok) { io_ok = false; break; }
                         }
                         reply_code = io_ok ? static_cast<int32_t>(msg.len) : abi::kErrInval;
@@ -547,8 +662,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = abi::kErrInval;
                 }
             } else {
-                uint32_t lba_base = 0;
-                uint32_t lba_limit = 0xFFFFFFFFu;
+                uint64_t lba_base = 0;
+                uint64_t lba_limit = 0xFFFFFFFFFFFFFFFFULL;
                 bool valid_ep = (cur_ep == ep_disk);
                 for (size_t i = 0; i < kMaxParts; ++i) {
                     if (parts[i].valid && cur_ep == parts[i].ep) {
@@ -558,88 +673,191 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         break;
                     }
                 }
-                if (valid_ep && msg.shm_id != 0 && msg.len > 0) {
-                    if (msg.len > 16384u || msg.shm_offset > 262144u || msg.len > 262144u - msg.shm_offset) {
+                const bool is_read = (msg.op == static_cast<uint32_t>(abi::OpCode::kRead));
+                const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
+                if (valid_ep && msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+                    reply_code = abi::kErrOk;
+                } else if (valid_ep && (is_read || is_write) && msg.shm_id != 0 && msg.len > 0) {
+                    const uint64_t part_bytes = (lba_limit == 0xFFFFFFFFFFFFFFFFULL)
+                        ? 0xFFFFFFFFFFFFFFFFULL
+                        : (lba_limit << 9);
+                    if (msg.len > 65536u || msg.shm_offset > 262144u || msg.len > 262144u - msg.shm_offset) {
                         reply_code = abi::kErrInval;
-                    } else {
-                    const uint32_t nsecs = (msg.len + 511u) / 512u;
-                    if (msg.file_offset >= lba_limit || nsecs > lba_limit - msg.file_offset ||
-                        msg.file_offset > 0xFFFFFFFFu - lba_base ||
-                        nsecs > 0xFFFFFFFFu - (lba_base + msg.file_offset)) {
-                        reply_code = abi::kErrInval;
-                    } else {
-                        const uint32_t phys_sec = lba_base + msg.file_offset;
-                        const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
-                        bool done_cached = false;
-                        // LRU sector cache for <= 4 KiB sector-aligned I/O (zero-I/O read hits + dirty write coalescing)
-                        if ((msg.len & 511u) == 0 && msg.len <= 4096u) {
-                            char* dst = map_client_shm(ring, msg.shm_id);
-                            if (dst) {
-                                uint8_t* target = reinterpret_cast<uint8_t*>(dst + msg.shm_offset);
-                                if (is_write) {
-                                    for (uint32_t s = 0; s < nsecs; ++s) {
-                                        int32_t idx = cache_find(phys_sec + s);
-                                        if (idx < 0) {
-                                            idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
-                                            ++cache_misses;
-                                        } else {
-                                            g_cache[idx].tick = ++cache_tick;
-                                            ++cache_hits;
-                                        }
-                                        for (size_t b = 0; b < 512u; ++b) g_cache[idx].data[b] = target[s * 512u + b];
-                                        if (!g_cache[idx].dirty) { g_cache[idx].dirty = true; ++cache_dirty; }
-                                    }
-                                    if (cache_dirty >= 48u) cache_flush_all();
-                                    done_cached = true;
-                                } else {
-                                    bool all_hit = true;
-                                    for (uint32_t s = 0; s < nsecs; ++s) {
-                                        if (cache_find(phys_sec + s) < 0) { all_hit = false; break; }
-                                    }
-                                    if (all_hit) {
-                                        for (uint32_t s = 0; s < nsecs; ++s) {
-                                            const int32_t idx = cache_find(phys_sec + s);
-                                            g_cache[idx].tick = ++cache_tick;
-                                            for (size_t b = 0; b < 512u; ++b) target[s * 512u + b] = g_cache[idx].data[b];
-                                            ++cache_hits;
-                                        }
-                                        mb();
-                                        done_cached = true;
-                                    } else {
-                                        // Flush dirty slots overlapping this range, read whole run in one DMA, populate cache
-                                        for (uint32_t s = 0; s < nsecs; ++s) {
-                                            const int32_t idx = cache_find(phys_sec + s);
-                                            if (idx >= 0 && g_cache[idx].dirty) { cache_flush_all(); break; }
-                                        }
-                                        if (hw_read_raw(phys_sec, target, msg.len)) {
-                                            for (uint32_t s = 0; s < nsecs; ++s) {
-                                                int32_t idx = cache_find(phys_sec + s);
-                                                if (idx < 0) idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
-                                                else g_cache[idx].tick = ++cache_tick;
-                                                for (size_t b = 0; b < 512u; ++b) g_cache[idx].data[b] = target[s * 512u + b];
-                                                ++cache_misses;
-                                            }
-                                        } else {
-                                            reply_code = abi::kErrInval;
-                                        }
-                                        done_cached = true;
-                                    }
-                                }
+                    } else if (msg.file_offset >= part_bytes) {
+                        reply_code = 0; // Clean EOF at/beyond partition or disk end
+                    } else if ((msg.file_offset & 511u) != 0) {
+                        // Unaligned byte-offset read support; unaligned writes are rejected.
+                        if (is_write) {
+                            reply_code = abi::kErrInval;
+                        } else {
+                            uint32_t req_len = msg.len;
+                            if (part_bytes != 0xFFFFFFFFFFFFFFFFULL && req_len > part_bytes - msg.file_offset) {
+                                req_len = static_cast<uint32_t>(part_bytes - msg.file_offset);
                             }
-                        }
-                        if (!done_cached) {
                             if (cache_dirty > 0) cache_flush_all();
                             char* dst = map_client_shm(ring, msg.shm_id);
                             if (dst) {
-                                char* target = dst + msg.shm_offset;
-                                const bool io_ok = is_write
-                                    ? hw_write_raw(phys_sec, target, msg.len)
-                                    : hw_read_raw(phys_sec, target, msg.len);
-                                if (!io_ok) reply_code = abi::kErrInval;
+                                uint8_t sec_buf[512];
+                                uint32_t done = 0;
+                                bool io_ok = true;
+                                while (done < req_len) {
+                                    const uint64_t cur_byte = msg.file_offset + done;
+                                    const uint64_t phys_sec = lba_base + (cur_byte >> 9);
+                                    const uint32_t sec_off = static_cast<uint32_t>(cur_byte & 511u);
+                                    uint32_t take = 512u - sec_off;
+                                    if (take > req_len - done) take = req_len - done;
+                                    if (!hw_read_raw(phys_sec, sec_buf, 512u)) {
+                                        io_ok = false;
+                                        break;
+                                    }
+                                    fast_copy(dst + msg.shm_offset + done, sec_buf + sec_off, take);
+                                    done += take;
+                                }
+                                reply_code = io_ok ? static_cast<int32_t>(done) : abi::kErrInval;
+                            } else {
+                                reply_code = abi::kErrInval;
+                            }
+                        }
+                    } else {
+                        const uint64_t lba_off = msg.file_offset >> 9;
+                        uint32_t req_len = msg.len;
+                        if (part_bytes != 0xFFFFFFFFFFFFFFFFULL && req_len > part_bytes - msg.file_offset) {
+                            req_len = static_cast<uint32_t>(part_bytes - msg.file_offset);
+                        }
+                        const uint32_t nsecs = (req_len + 511u) / 512u;
+                        if (lba_off > 0xFFFFFFFFFFFFFFFFULL - lba_base ||
+                            nsecs > 0xFFFFFFFFFFFFFFFFULL - (lba_base + lba_off)) {
+                            reply_code = abi::kErrInval;
+                        } else {
+                            const uint64_t phys_sec = lba_base + lba_off;
+                            bool done_cached = false;
+                            // LRU sector cache for <= 4 KiB sector-aligned I/O (zero-I/O read hits + dirty write coalescing)
+                            if ((req_len & 511u) == 0 && req_len <= 4096u) {
+                                char* dst = map_client_shm(ring, msg.shm_id);
+                                if (dst) {
+                                    uint8_t* target = reinterpret_cast<uint8_t*>(dst + msg.shm_offset);
+                                    if (is_write) {
+                                        for (uint32_t s = 0; s < nsecs; ++s) {
+                                            int32_t idx = cache_find(phys_sec + s);
+                                            if (idx < 0) {
+                                                idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
+                                                ++cache_misses;
+                                            } else {
+                                                g_cache[idx].tick = ++cache_tick;
+                                                ++cache_hits;
+                                            }
+                                            fast_copy(g_cache[idx].data, target + s * 512u, 512u);
+                                            if (!g_cache[idx].dirty) { g_cache[idx].dirty = true; ++cache_dirty; }
+                                        }
+                                        if (cache_dirty >= 48u) cache_flush_all();
+                                        done_cached = true;
+                                    } else {
+                                        bool all_hit = true;
+                                        for (uint32_t s = 0; s < nsecs; ++s) {
+                                            if (cache_find(phys_sec + s) < 0) { all_hit = false; break; }
+                                        }
+                                        if (all_hit) {
+                                            for (uint32_t s = 0; s < nsecs; ++s) {
+                                                const int32_t idx = cache_find(phys_sec + s);
+                                                g_cache[idx].tick = ++cache_tick;
+                                                fast_copy(target + s * 512u, g_cache[idx].data, 512u);
+                                                ++cache_hits;
+                                            }
+                                            mb();
+                                            done_cached = true;
+                                        } else {
+                                            // Flush dirty slots overlapping this range, read whole run in one DMA, populate cache
+                                            for (uint32_t s = 0; s < nsecs; ++s) {
+                                                const int32_t idx = cache_find(phys_sec + s);
+                                                if (idx >= 0 && g_cache[idx].dirty) { cache_flush_all(); break; }
+                                            }
+                                            if (hw_read_raw(phys_sec, target, req_len)) {
+                                                for (uint32_t s = 0; s < nsecs; ++s) {
+                                                    int32_t idx = cache_find(phys_sec + s);
+                                                    if (idx < 0) idx = static_cast<int32_t>(cache_alloc_slot(phys_sec + s));
+                                                    else g_cache[idx].tick = ++cache_tick;
+                                                    fast_copy(g_cache[idx].data, target + s * 512u, 512u);
+                                                    ++cache_misses;
+                                                }
+                                            } else {
+                                                reply_code = abi::kErrInval;
+                                            }
+                                            done_cached = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!done_cached) {
+                                if (cache_dirty > 0) cache_flush_all();
+                                if (is_write) {
+                                    // Invalidate any cached sectors overlapping a direct uncached write.
+                                    for (size_t i = 0; i < kCacheSlots; ++i) {
+                                        if (g_cache[i].valid && g_cache[i].lba >= phys_sec &&
+                                            g_cache[i].lba - phys_sec < nsecs) {
+                                            g_cache[i].valid = false;
+                                        }
+                                    }
+                                }
+                                bool sg_attempted = false;
+                                if (dev && dev->io_direct_sg && (req_len & 511u) == 0 &&
+                                    (msg.shm_offset & 511u) == 0 && req_len <= 65536u &&
+                                    msg.shm_offset + req_len <= kMaxShmPages * 4096u) {
+                                    const uint32_t end_page = (msg.shm_offset + req_len + 4095u) / 4096u;
+                                    if (resolve_client_shm_pages(ring, msg.shm_id, end_page)) {
+                                        blk::SgSeg segs[kMaxShmPages]{};
+                                        size_t seg_count = 0;
+                                        uint32_t cur_off = msg.shm_offset;
+                                        uint32_t rem = req_len;
+                                        while (rem > 0 && seg_count < kMaxShmPages) {
+                                            const uint32_t p = cur_off / 4096u;
+                                            const uint32_t poff = cur_off % 4096u;
+                                            uint32_t take = 4096u - poff;
+                                            if (take > rem) take = rem;
+                                            const uint64_t pa = g_shm_pa[msg.shm_id][p] + poff;
+                                            if (seg_count > 0 &&
+                                                segs[seg_count - 1].phys_addr + segs[seg_count - 1].byte_len == pa) {
+                                                segs[seg_count - 1].byte_len += take;
+                                            } else {
+                                                segs[seg_count].phys_addr = pa;
+                                                segs[seg_count].byte_len = take;
+                                                ++seg_count;
+                                            }
+                                            cur_off += take;
+                                            rem -= take;
+                                        }
+                                        if (rem == 0 && seg_count > 0) {
+                                            sg_attempted = true;
+                                            mb();
+                                            const bool io_ok = dev->io_direct_sg(dev, ring, is_write, phys_sec, segs, seg_count);
+                                            mb();
+                                            if (io_ok) {
+                                                if (req_len > 512u) ++cache_dma_multi;
+                                            } else {
+                                                reply_code = abi::kErrInval;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!sg_attempted) {
+                                    char* dst = map_client_shm(ring, msg.shm_id);
+                                    if (dst) {
+                                        char* target = dst + msg.shm_offset;
+                                        const bool io_ok = is_write
+                                            ? hw_write_raw(phys_sec, target, req_len)
+                                            : hw_read_raw(phys_sec, target, req_len);
+                                        if (!io_ok) reply_code = abi::kErrInval;
+                                    } else {
+                                        reply_code = abi::kErrInval;
+                                    }
+                                }
+                            }
+                            if (reply_code == abi::kErrOk) {
+                                reply_code = static_cast<int32_t>(req_len);
                             }
                         }
                     }
-                    }
+                } else {
+                    reply_code = abi::kErrInval;
                 }
             }
             has_reply = true;

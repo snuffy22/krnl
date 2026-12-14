@@ -199,6 +199,16 @@ inline bool tgsi_parse_operand(const char* p, size_t len, TgsiReg* out) {
 inline bool tgsi_parse_line(const char* ln, size_t ll, TgsiInsn* out) {
     if (!ln || !out) return false;
     while (ll > 0u && (ln[0] == ' ' || ln[0] == '\t')) { ++ln; --ll; }
+    // Skip optional numeric line-number prefix emitted by emit_tgsi (e.g. "0: SUB ...")
+    {
+        size_t d = 0u;
+        while (d < ll && ln[d] >= '0' && ln[d] <= '9') ++d;
+        if (d > 0u && d < ll && ln[d] == ':') {
+            ln += d + 1u;
+            ll -= d + 1u;
+            while (ll > 0u && (ln[0] == ' ' || ln[0] == '\t')) { ++ln; --ll; }
+        }
+    }
     while (ll > 0u && (ln[ll - 1u] == '\r' || ln[ll - 1u] == ' ' || ln[ll - 1u] == '\t')) --ll;
     if (ll < 3u) return false;
 

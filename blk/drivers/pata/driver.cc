@@ -41,11 +41,14 @@ struct [[gnu::packed]] BmPrdEntry {
 };
 static_assert(sizeof(BmPrdEntry) == 8);
 
+constexpr size_t kPataMaxPrd = 32;
+
 struct PataDmaPage {
-    BmPrdEntry prd;           // 0x000..0x007
-    uint8_t    pad[504];      // 0x008..0x1FF
-    uint8_t    sector[512];   // 0x200..0x3FF
+    BmPrdEntry prd[kPataMaxPrd]; // 0x000..0x0FF (256 bytes, naturally aligned within 4 KiB page)
+    uint8_t    pad[256];         // 0x100..0x1FF
+    uint8_t    sector[512];      // 0x200..0x3FF
 };
+static_assert(__builtin_offsetof(PataDmaPage, sector) == 0x200u);
 
 struct PataDev {
     BlkDev       base;
@@ -67,19 +70,23 @@ inline uint8_t inb(uint16_t port) {
     asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
     return v;
 }
-inline uint16_t inw(uint16_t port) {
-    uint16_t v = 0;
-    asm volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
 inline void outb(uint16_t port, uint8_t v) {
     asm volatile("outb %0, %1" : : "a"(v), "Nd"(port));
 }
-inline void outw(uint16_t port, uint16_t v) {
-    asm volatile("outw %0, %1" : : "a"(v), "Nd"(port));
-}
 inline void outl(uint16_t port, uint32_t v) {
     asm volatile("outl %0, %1" : : "a"(v), "Nd"(port));
+}
+inline void insw(uint16_t port, void* dst, size_t count) {
+    asm volatile("cld; rep insw"
+                 : "+D"(dst), "+c"(count)
+                 : "d"(port)
+                 : "memory");
+}
+inline void outsw(uint16_t port, const void* src, size_t count) {
+    asm volatile("cld; rep outsw"
+                 : "+S"(src), "+c"(count)
+                 : "d"(port)
+                 : "memory");
 }
 
 inline void ata_delay400(uint16_t ctrl) {
@@ -107,15 +114,15 @@ bool ata_wait_drq(uint16_t io) {
     return false;
 }
 
-void ata_setup_lba(uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t lba, bool use_lba48) {
+void ata_setup_lba(uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t lba, uint32_t sec_cnt, bool use_lba48) {
     if (use_lba48) {
         outb(static_cast<uint16_t>(io + kAtaDrive), static_cast<uint8_t>(0x40u | ((drive & 1u) << 4)));
         ata_delay400(ctrl);
-        outb(static_cast<uint16_t>(io + kAtaSecCnt), 0u);
+        outb(static_cast<uint16_t>(io + kAtaSecCnt), static_cast<uint8_t>((sec_cnt >> 8) & 0xFFu));
         outb(static_cast<uint16_t>(io + kAtaLbaLo),  static_cast<uint8_t>((lba >> 24) & 0xFFu));
         outb(static_cast<uint16_t>(io + kAtaLbaMid), static_cast<uint8_t>((lba >> 32) & 0xFFu));
         outb(static_cast<uint16_t>(io + kAtaLbaHi),  static_cast<uint8_t>((lba >> 40) & 0xFFu));
-        outb(static_cast<uint16_t>(io + kAtaSecCnt), 1u);
+        outb(static_cast<uint16_t>(io + kAtaSecCnt), static_cast<uint8_t>(sec_cnt & 0xFFu));
         outb(static_cast<uint16_t>(io + kAtaLbaLo),  static_cast<uint8_t>(lba & 0xFFu));
         outb(static_cast<uint16_t>(io + kAtaLbaMid), static_cast<uint8_t>((lba >> 8) & 0xFFu));
         outb(static_cast<uint16_t>(io + kAtaLbaHi),  static_cast<uint8_t>((lba >> 16) & 0xFFu));
@@ -123,23 +130,52 @@ void ata_setup_lba(uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t lba, bool
         outb(static_cast<uint16_t>(io + kAtaDrive),
              static_cast<uint8_t>(0xE0u | ((drive & 1u) << 4) | ((lba >> 24) & 0x0Fu)));
         ata_delay400(ctrl);
-        outb(static_cast<uint16_t>(io + kAtaSecCnt), 1u);
+        outb(static_cast<uint16_t>(io + kAtaSecCnt), static_cast<uint8_t>(sec_cnt & 0xFFu));
         outb(static_cast<uint16_t>(io + kAtaLbaLo),  static_cast<uint8_t>(lba & 0xFFu));
         outb(static_cast<uint16_t>(io + kAtaLbaMid), static_cast<uint8_t>((lba >> 8) & 0xFFu));
         outb(static_cast<uint16_t>(io + kAtaLbaHi),  static_cast<uint8_t>((lba >> 16) & 0xFFu));
     }
 }
 
-bool pata_io_dma_phys(PataDev* d, uint64_t sector, bool is_write, uint32_t phys_buf, uint32_t byte_len) {
-    if (byte_len == 0u || (byte_len & 511u) != 0u || byte_len > 4096u) return false;
-    const uint32_t sec_cnt = byte_len / 512u;
-    const bool use_48 = d->lba48 && (sector + sec_cnt >= 0x10000000ULL);
+bool pata_io_dma_sg(PataDev* d, abi::IoRing& ring, uint64_t sector, bool is_write,
+                    const SgSeg* segs, size_t seg_count) {
+    if (!d || !d->dma_ok || !d->dma || !segs || seg_count == 0u) return false;
 
-    // Program single PRDT entry (EOT = 0x8000); safe because reqs are within a single 4 KiB page.
-    d->dma->prd.addr  = phys_buf;
-    d->dma->prd.count = static_cast<uint16_t>(byte_len);
-    d->dma->prd.flags = 0x8000u;
+    uint32_t total = 0u;
+    size_t prd_cnt = 0u;
+    for (size_t i = 0; i < seg_count; ++i) {
+        const uint64_t pa = segs[i].phys_addr;
+        const uint32_t len = segs[i].byte_len;
+        if (pa == 0u || len == 0u || (pa & 1u) != 0u || (len & 1u) != 0u) return false;
+        if (len > 65536u || total > 65536u - len) return false;
+        // BMIDE is 32-bit DMA only.
+        if (pa > 0xFFFFFFFFULL || pa + len > 0xFFFFFFFFULL) return false;
+        total += len;
+
+        uint32_t addr = static_cast<uint32_t>(pa);
+        uint32_t rem = len;
+        while (rem > 0u) {
+            if (prd_cnt >= kPataMaxPrd) return false;
+            // BMIDE PRD entries must not cross a 64 KiB physical boundary.
+            const uint32_t to_boundary = 0x10000u - (addr & 0xFFFFu);
+            const uint32_t chunk = (rem < to_boundary) ? rem : to_boundary;
+            d->dma->prd[prd_cnt].addr  = addr;
+            d->dma->prd[prd_cnt].count = static_cast<uint16_t>(chunk & 0xFFFFu); // 65536 encodes as 0
+            d->dma->prd[prd_cnt].flags = 0u;
+            ++prd_cnt;
+            addr += chunk;
+            rem  -= chunk;
+        }
+    }
+
+    if (total == 0u || (total & 511u) != 0u || total > 65536u || prd_cnt == 0u) return false;
+    const uint32_t sec_cnt = total >> 9;
+    if (d->sectors > 0u && (sector >= d->sectors || sec_cnt > d->sectors - sector)) return false;
+
+    d->dma->prd[prd_cnt - 1u].flags = 0x8000u; // EOT on last PRD entry
     blk_mb();
+
+    const bool use_48 = d->lba48 && (sector + sec_cnt >= 0x10000000ULL);
 
     outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);     // Stop DMA
     outb(static_cast<uint16_t>(d->bm_base + kBmSts), 0x06u);  // Clear IRQ | ERR
@@ -148,8 +184,7 @@ bool pata_io_dma_phys(PataDev* d, uint64_t sector, bool is_write, uint32_t phys_
     outb(static_cast<uint16_t>(d->bm_base + kBmCmd), dir_bit);
 
     if (!ata_wait_not_busy(d->io_base)) return false;
-    ata_setup_lba(d->io_base, d->ctrl_base, d->drive, sector, use_48);
-    outb(static_cast<uint16_t>(d->io_base + kAtaSecCnt), static_cast<uint8_t>(sec_cnt));
+    ata_setup_lba(d->io_base, d->ctrl_base, d->drive, sector, sec_cnt, use_48);
 
     const uint8_t cmd = is_write ? (use_48 ? 0x35u : 0xCAu) : (use_48 ? 0x25u : 0xC8u);
     outb(static_cast<uint16_t>(d->io_base + kAtaCmd), cmd);
@@ -165,6 +200,9 @@ bool pata_io_dma_phys(PataDev* d, uint64_t sector, bool is_write, uint32_t phys_
                 break;
             }
         }
+        if ((spin & 0xFFu) == 0xFFu) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 116));
+        }
     }
     outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);
     outb(static_cast<uint16_t>(d->bm_base + kBmSts), 0x06u);
@@ -172,28 +210,48 @@ bool pata_io_dma_phys(PataDev* d, uint64_t sector, bool is_write, uint32_t phys_
     return ok;
 }
 
-bool pata_io_dma(PataDev* d, uint64_t sector, bool is_write, void* buf) {
+bool pata_io_dma_phys(PataDev* d, abi::IoRing& ring, uint64_t sector, bool is_write,
+                      uint32_t phys_buf, uint32_t byte_len) {
+    const SgSeg seg{static_cast<uint64_t>(phys_buf), byte_len};
+    return pata_io_dma_sg(d, ring, sector, is_write, &seg, 1u);
+}
+
+bool pata_io_dma(PataDev* d, abi::IoRing& ring, uint64_t sector, bool is_write, void* buf) {
     if (is_write) {
         const auto* src = static_cast<const uint8_t*>(buf);
-        for (size_t i = 0; i < 512u; ++i) d->dma->sector[i] = src[i];
+        auto* dst = reinterpret_cast<uint64_t*>(d->dma->sector);
+        for (size_t i = 0; i < 64u; ++i) {
+            uint64_t w = 0u;
+            __builtin_memcpy(&w, src + i * 8u, sizeof(w));
+            dst[i] = w;
+        }
     }
-    if (!pata_io_dma_phys(d, sector, is_write, d->dma_pa + 0x200u, 512u)) return false;
+    if (!pata_io_dma_phys(d, ring, sector, is_write, d->dma_pa + 0x200u, 512u)) return false;
     if (!is_write) {
         auto* dst = static_cast<uint8_t*>(buf);
-        const auto* src = reinterpret_cast<const volatile uint8_t*>(d->dma->sector);
-        for (size_t i = 0; i < 512u; ++i) dst[i] = src[i];
+        const auto* src = reinterpret_cast<const volatile uint64_t*>(d->dma->sector);
+        for (size_t i = 0; i < 64u; ++i) {
+            const uint64_t w = src[i];
+            __builtin_memcpy(dst + i * 8u, &w, sizeof(w));
+        }
     }
     return true;
 }
 
-bool pata_io_direct_batch(BlkDev* self, abi::IoRing& /*ring*/, const DirectReq* reqs, size_t count) {
+bool pata_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
+                       const SgSeg* segs, size_t seg_count) {
+    auto* d = reinterpret_cast<PataDev*>(self);
+    return pata_io_dma_sg(d, ring, sector, is_write, segs, seg_count);
+}
+
+bool pata_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
     auto* d = reinterpret_cast<PataDev*>(self);
     if (!d->dma_ok || !reqs) return false;
     for (size_t i = 0; i < count; ++i) {
         const DirectReq& r = reqs[i];
         if (r.phys_buf == 0u || r.phys_buf + r.byte_len > 0xFFFFFFFFULL) return false;
-        if (d->sectors > 0 && r.sector + (r.byte_len / 512u) > d->sectors) return false;
-        if (!pata_io_dma_phys(d, r.sector, r.is_write, static_cast<uint32_t>(r.phys_buf), r.byte_len)) {
+        if (d->sectors > 0u && r.sector + (r.byte_len >> 9) > d->sectors) return false;
+        if (!pata_io_dma_phys(d, ring, r.sector, r.is_write, static_cast<uint32_t>(r.phys_buf), r.byte_len)) {
             return false;
         }
     }
@@ -203,35 +261,35 @@ bool pata_io_direct_batch(BlkDev* self, abi::IoRing& /*ring*/, const DirectReq* 
 bool pata_io_pio(PataDev* d, uint64_t sector, bool is_write, void* buf) {
     const bool use_48 = d->lba48 && (sector >= 0x10000000ULL);
     if (!ata_wait_not_busy(d->io_base)) return false;
-    ata_setup_lba(d->io_base, d->ctrl_base, d->drive, sector, use_48);
+    ata_setup_lba(d->io_base, d->ctrl_base, d->drive, sector, 1u, use_48);
 
     const uint8_t cmd = is_write ? (use_48 ? 0x34u : 0x30u) : (use_48 ? 0x24u : 0x20u);
     outb(static_cast<uint16_t>(d->io_base + kAtaCmd), cmd);
     if (!ata_wait_drq(d->io_base)) return false;
 
-    auto* wbuf = static_cast<uint16_t*>(buf);
+    const uint16_t data_port = static_cast<uint16_t>(d->io_base + kAtaData);
     if (is_write) {
-        for (size_t i = 0; i < 256u; ++i) outw(static_cast<uint16_t>(d->io_base + kAtaData), wbuf[i]);
+        outsw(data_port, buf, 256u);
         outb(static_cast<uint16_t>(d->io_base + kAtaCmd), use_48 ? 0xEAu : 0xE7u); // FLUSH CACHE
         uint8_t st = 0;
         return ata_wait_not_busy(d->io_base, &st) && ((st & (kStErr | kStDf)) == 0u);
     }
-    for (size_t i = 0; i < 256u; ++i) wbuf[i] = inw(static_cast<uint16_t>(d->io_base + kAtaData));
+    insw(data_port, buf, 256u);
     uint8_t st = 0;
     return ata_wait_not_busy(d->io_base, &st) && ((st & (kStErr | kStDf)) == 0u);
 }
 
-bool pata_read_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, char* out_buf, size_t len) {
+bool pata_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
     auto* d = reinterpret_cast<PataDev*>(self);
     if (!out_buf || len < 512u || (d->sectors > 0 && sector >= d->sectors)) return false;
-    if (d->dma_ok && pata_io_dma(d, sector, false, out_buf)) return true;
+    if (d->dma_ok && pata_io_dma(d, ring, sector, false, out_buf)) return true;
     return pata_io_pio(d, sector, false, out_buf);
 }
 
-bool pata_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, const char* in_buf, size_t len) {
+bool pata_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) {
     auto* d = reinterpret_cast<PataDev*>(self);
     if (!in_buf || len < 512u || (d->sectors > 0 && sector >= d->sectors)) return false;
-    if (d->dma_ok && pata_io_dma(d, sector, true, const_cast<char*>(in_buf))) return true;
+    if (d->dma_ok && pata_io_dma(d, ring, sector, true, const_cast<char*>(in_buf))) return true;
     return pata_io_pio(d, sector, true, const_cast<char*>(in_buf));
 }
 
@@ -262,7 +320,7 @@ bool identify_drive(uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t* out_sec
 
     if (!ata_wait_drq(io)) return false;
     uint16_t id[256]{};
-    for (size_t i = 0; i < 256u; ++i) id[i] = inw(static_cast<uint16_t>(io + kAtaData));
+    insw(static_cast<uint16_t>(io + kAtaData), id, 256u);
 
     const bool has_lba48 = (id[83] & (1u << 10)) != 0u;
     uint64_t secs = static_cast<uint64_t>(id[60]) | (static_cast<uint64_t>(id[61]) << 16);
@@ -361,9 +419,11 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     d.base.name            = d.dma_ok ? "pata-dma" : "pata-pio";
+    d.base.max_dma_bytes   = d.dma_ok ? 65536u : 4096u;
     d.base.read_sector     = pata_read_sector;
     d.base.write_sector    = pata_write_sector;
     d.base.io_direct_batch = d.dma_ok ? pata_io_direct_batch : nullptr;
+    d.base.io_direct_sg    = d.dma_ok ? pata_io_direct_sg : nullptr;
     return &d.base;
 }
 #else

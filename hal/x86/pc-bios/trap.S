@@ -7,6 +7,7 @@
 
 .global hal_gdt_flush
 .global hal_enter_user_mode_asm
+.global hal_resume_user_frame_asm
 .global hal_irq0_entry
 .global hal_irq1_entry
 .global hal_irq2_entry
@@ -33,6 +34,7 @@
 .global hal_irq23_entry
 .global hal_syscall_entry
 .global hal_ipi_entry
+.global hal_lapic_timer_entry
 .global hal_spurious_entry
 .global hal_exc_gp_entry
 .global hal_exc_pf_entry
@@ -78,6 +80,28 @@ hal_enter_user_mode_asm:
     xor %esi, %esi
     xor %edi, %edi
     xor %ebp, %ebp
+    iret
+
+/*
+ * Resume any saved 32-bit TrapFrame onto kstack_top - 76 and iret to Ring 3.
+ * cdecl: 4(%esp) = const TrapFrame* tf, 8(%esp) = uint32_t kstack_top.
+ */
+hal_resume_user_frame_asm:
+    cli
+    mov 4(%esp), %esi     /* src TrapFrame* */
+    mov 8(%esp), %edx     /* kstack_top */
+    sub $76, %edx         /* sizeof(TrapFrame) == 19 * 4 == 76 */
+    mov %edx, %esp
+    mov %esp, %edi
+    mov $19, %ecx
+    cld
+    rep movsl
+    pop %gs
+    pop %fs
+    pop %es
+    pop %ds
+    popa
+    add $8, %esp          /* pop vector + error_code */
     iret
 
 /*
@@ -127,6 +151,11 @@ hal_syscall_entry:
 hal_ipi_entry:
     pushl $0
     pushl $0xF0           /* vector 0xF0 = cross-core IPI */
+    jmp hal_trap_common
+
+hal_lapic_timer_entry:
+    pushl $0
+    pushl $0xF1           /* vector 0xF1 = per-CPU LAPIC timer */
     jmp hal_trap_common
 
 hal_spurious_entry:

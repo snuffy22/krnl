@@ -62,9 +62,9 @@ XhciDev g_xhci{};
 
 inline uintptr_t xhci_dma_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000120000ULL;
+    return 0x00000010001A0000ULL;
 #else
-    return 0x10120000U;
+    return 0x101A0000U;
 #endif
 }
 

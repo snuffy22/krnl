@@ -32,6 +32,14 @@ struct SwRasterState {
     bool     tex_filter_lin = false;
 };
 
+// Saturating float to int32 conversion; NaN maps to 0 (client vertex data is untrusted).
+inline int32_t sw_f2i(float f) {
+    if (!(f == f)) return 0;
+    if (f >= 2147483520.0f) return 2147483520;
+    if (f <= -2147483520.0f) return -2147483520;
+    return static_cast<int32_t>(f);
+}
+
 // Fast 64-bit aligned color clear (from mesa-remeber swrast f02f120).
 void sw_clear_color32(const SwSurface& dst, uint32_t rgb);
 

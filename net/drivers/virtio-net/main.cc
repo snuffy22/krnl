@@ -173,7 +173,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-            int32_t rc = 0;
+            int32_t rc = abi::kErrInval;
             if (msg.shm_id != 0 && msg.len > 0 && msg.len <= 1514) {
                 if (nic->tx_frame_direct &&
                     nic->tx_frame_direct(nic, ring, msg.shm_id, msg.shm_offset, msg.len)) {

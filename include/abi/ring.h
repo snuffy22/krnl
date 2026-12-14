@@ -230,12 +230,12 @@ struct IpcMsg {
     uint32_t len;
     uint32_t shm_id;     // Non-zero when zero-copy SHM payload is used
     uint32_t shm_offset; // Offset into shared 4 KiB page
-    uint32_t file_offset;// Byte/sector offset for kRead/kWrite, or op_flags for kOpen/kMkdir/kStat
+    uint64_t file_offset;// 64-bit byte offset for kRead/kWrite, or op_flags for kOpen/kMkdir/kStat
     uint32_t reserved;   // Endpoint index on kIpcRecvAny
     uint32_t fid;        // Server-assigned file handle for prefix-mounted VFS
     uint16_t client_uid; // Caller UID credential
     uint16_t client_gid; // Caller GID credential
-    char     data[104];  // Inline fallback payload / subpath for kOpen & kUnlink
+    char     data[100];  // Inline fallback payload / subpath for kOpen & kUnlink
 };
 
 struct alignas(64) Sqe {

@@ -141,6 +141,18 @@ uintptr_t mem_fb_va_base() {
 #endif
 }
 
+// Map the display BARs of the device on this /dev/pci line and hand them to a driver probe.
+FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoRing&, const abi::PciDevInfo&)) {
+    const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
+    const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
+    const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
+    abi::PciDevInfo pinfo{};
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&pinfo), sizeof(pinfo), 3, 109);
+    q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
+    if (usr::ring_call(ring, q) != 0 || !pinfo.present) return nullptr;
+    return probe(ring, pinfo);
+}
+
 } // namespace
 
 FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t count) {
@@ -163,31 +175,14 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         for (size_t i = 0; i < count; ++i) {
             const auto& drv = table[i];
             if (drv.vendor == vend && drv.device == did) {
-                const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
-                const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
-                const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
-                abi::PciDevInfo pinfo{};
-                abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                           reinterpret_cast<uintptr_t>(&pinfo),
-                                           sizeof(pinfo), 3, 109);
-                q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
-                if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                    if (FbDev* d = drv.probe(ring, pinfo)) return d;
-                }
+                if (FbDev* d = map_and_probe(ring, ln, drv.probe)) return d;
             }
         }
         if (table == kNativeGpuDrivers && vend == abi::kPciVendAti && abi::pci_is_amd_gcn(did)) {
-            const uint8_t bus  = static_cast<uint8_t>(parse_hex_n(ln, 2));
-            const uint8_t slot = static_cast<uint8_t>(parse_hex_n(ln + 3, 2));
-            const uint8_t func = static_cast<uint8_t>(ln[6] - '0');
-            abi::PciDevInfo pinfo{};
-            abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                       reinterpret_cast<uintptr_t>(&pinfo),
-                                       sizeof(pinfo), 3, 109);
-            q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
-            if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                if (FbDev* d = probe_amd_gcn_pci(ring, pinfo)) return d;
-            }
+            if (FbDev* d = map_and_probe(ring, ln, probe_amd_gcn_pci)) return d;
+        }
+        if (table == kNativeGpuDrivers && vend == abi::kPciVendNvidia && abi::pci_is_nv_gf100(did)) {
+            if (FbDev* d = map_and_probe(ring, ln, probe_nv_fermi_pci)) return d;
         }
     }
     return nullptr;

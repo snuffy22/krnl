@@ -86,7 +86,7 @@ bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = shm_off;
-    rd.aux[1] = sector;
+    rd.aux[1] = static_cast<uint64_t>(sector) << 9;
     return blk_ring_call_bounded(ring, rd) >= 0;
 }
 
@@ -96,7 +96,7 @@ bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32
     wr.flags = abi::kSqeFlagShm;
     wr.aux[0] = shm_id;
     wr.offset = shm_off;
-    wr.aux[1] = sector;
+    wr.aux[1] = static_cast<uint64_t>(sector) << 9;
     if (blk_ring_call_bounded(ring, wr) < 0) return false;
     // FIFO barrier against blk-srv so SHM buffer is never overwritten before DMA completes.
     abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
@@ -765,8 +765,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         reply_code = abi::kErrBadFd;
                     }
-                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.shm_id != 0) {
-                    if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
+                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+                    if (msg.shm_id == 0 || !client_page) {
+                        reply_code = abi::kErrInval;
+                    } else if (msg.fid > 0 && msg.fid < kMaxOpenFids && fids[msg.fid].used) {
                         const uint32_t ino = fids[msg.fid].inode_idx;
                         char* dst = client_page;
                         if (dst && (ino == 0xFFFFFFFFu || inodes[ino].kind == 2)) {
@@ -1138,9 +1140,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
 
             reply_status = abi::kErrOk;
-            if (msg.shm_id != 0) {
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                 char* dst = client_page;
-                if (dst) {
+                if (msg.shm_id == 0 || !dst) {
+                    reply_status = static_cast<uint32_t>(abi::kErrInval);
+                } else {
                     const size_t offset = msg.file_offset;
                     const size_t remaining = offset < src_len ? src_len - offset : 0;
                     const size_t n = remaining < msg.len ? remaining : msg.len;

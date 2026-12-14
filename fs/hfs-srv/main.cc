@@ -79,7 +79,7 @@ bool blk_read_sectors(abi::IoRing& ring, uint32_t lba, uint32_t count, uint8_t* 
         sqe.flags = abi::kSqeFlagShm;
         sqe.offset = 0; // shm_offset
         sqe.aux[0] = g_hfs.blk_shm_id;
-        sqe.aux[1] = lba + done; // file_offset (LBA)
+        sqe.aux[1] = static_cast<uint64_t>(lba + done) << 9; // byte offset
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(ring, sqe);
         if (r < 0) return false;

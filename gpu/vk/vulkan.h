@@ -39,6 +39,9 @@ struct VkDescriptorSetLayout_T;
 struct VkDescriptorPool_T;
 struct VkDescriptorSet_T;
 struct VkFence_T;
+struct VkSampler_T;
+struct VkImageView_T;
+struct VkFramebuffer_T;
 
 using VkInstance            = VkInstance_T*;
 using VkPhysicalDevice      = VkPhysicalDevice_T*;
@@ -58,6 +61,9 @@ using VkDescriptorSetLayout = VkDescriptorSetLayout_T*;
 using VkDescriptorPool      = VkDescriptorPool_T*;
 using VkDescriptorSet       = VkDescriptorSet_T*;
 using VkFence               = VkFence_T*;
+using VkSampler             = VkSampler_T*;
+using VkImageView           = VkImageView_T*;
+using VkFramebuffer         = VkFramebuffer_T*;
 
 enum VkResult : int32_t {
     VK_SUCCESS                      = 0,
@@ -99,6 +105,9 @@ enum VkStructureType : uint32_t {
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO                = 42,
     VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO                   = 43,
     VK_STRUCTURE_TYPE_FENCE_CREATE_INFO                        = 8,
+    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO                   = 15,
+    VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO                      = 31,
+    VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO                  = 37,
     VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR                = 1000001000,
     VK_STRUCTURE_TYPE_PRESENT_INFO_KHR                         = 1000001001,
 };
@@ -106,8 +115,25 @@ enum VkStructureType : uint32_t {
 enum VkBlendFactor : uint32_t {
     VK_BLEND_FACTOR_ZERO                = 0,
     VK_BLEND_FACTOR_ONE                 = 1,
+    VK_BLEND_FACTOR_SRC_COLOR           = 2,
+    VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR = 3,
+    VK_BLEND_FACTOR_DST_COLOR           = 4,
+    VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR = 5,
     VK_BLEND_FACTOR_SRC_ALPHA           = 6,
     VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA = 7,
+    VK_BLEND_FACTOR_DST_ALPHA           = 8,
+    VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA = 9,
+};
+
+enum VkFilter : uint32_t {
+    VK_FILTER_NEAREST = 0,
+    VK_FILTER_LINEAR  = 1,
+};
+
+enum VkSamplerAddressMode : uint32_t {
+    VK_SAMPLER_ADDRESS_MODE_REPEAT          = 0,
+    VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT = 1,
+    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE   = 2,
 };
 
 enum VkBlendOp : uint32_t {
@@ -349,6 +375,7 @@ struct VkPipelineColorBlendAttachmentState {
     VkBlendFactor srcColorBlendFactor;
     VkBlendFactor dstColorBlendFactor;
     VkBlendOp     colorBlendOp;
+    VkFlags       colorWriteMask = 0xFu;
 };
 
 struct VkPipelineColorBlendStateCreateInfo {
@@ -379,7 +406,34 @@ struct VkDescriptorSetAllocateInfo {
 };
 
 struct VkDescriptorImageInfo {
-    VkImage image;
+    VkImage   image;
+    VkSampler sampler = VK_NULL_HANDLE;
+};
+
+struct VkSamplerCreateInfo {
+    VkStructureType      sType;
+    const void*          pNext;
+    VkFilter             magFilter;
+    VkFilter             minFilter;
+    VkSamplerAddressMode addressModeU;
+    VkSamplerAddressMode addressModeV;
+};
+
+struct VkImageViewCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkImage         image;
+    VkFormat        format;
+};
+
+struct VkFramebufferCreateInfo {
+    VkStructureType    sType;
+    const void*        pNext;
+    VkRenderPass       renderPass;
+    uint32_t           attachmentCount;
+    const VkImageView* pAttachments;
+    uint32_t           width;
+    uint32_t           height;
 };
 
 struct VkWriteDescriptorSet {
@@ -431,6 +485,7 @@ struct VkRenderPassBeginInfo {
     VkRect2D            renderArea;
     uint32_t            clearValueCount;
     const VkClearValue* pClearValues;
+    VkFramebuffer       framebuffer = VK_NULL_HANDLE;
 };
 
 struct VkCommandPoolCreateInfo {
@@ -485,6 +540,12 @@ VkResult vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset
 void     vkUnmapMemory(VkDevice device, VkDeviceMemory memory);
 VkResult vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo, VkImage* pImage);
 void     vkDestroyImage(VkDevice device, VkImage image);
+VkResult vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo, VkImageView* pView);
+void     vkDestroyImageView(VkDevice device, VkImageView view);
+VkResult vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo, VkSampler* pSampler);
+void     vkDestroySampler(VkDevice device, VkSampler sampler);
+VkResult vkCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* pCreateInfo, VkFramebuffer* pFramebuffer);
+void     vkDestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer);
 
 // Shaders, RenderPass & Pipelines
 VkResult vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo, VkShaderModule* pShaderModule);
