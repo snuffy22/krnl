@@ -76,7 +76,6 @@ struct VirtioBlkDev {
     uint32_t used_off = 0x400;
     uint32_t buf_off = 0x800;
     uint16_t avail_idx = 0;
-    uint16_t last_used_idx = 0;
 
     void ack_isr() {
         if (is_pci_modern) {
@@ -108,17 +107,18 @@ struct VirtioBlkDev {
     }
 
     bool wait_completion(abi::IoRing& ring, volatile uint16_t* used_idx_ptr) {
-        // Brief fast-path poll before blocking on IRQ.
+        // Only one submission (possibly two chains) is in flight. All its
+        // descriptors and DMA buffers remain owned by the device until the
+        // 16-bit used index catches up with the published available index.
         for (uint32_t spin = 0; spin < 64u; ++spin) {
             blk_mb();
-            if (*used_idx_ptr != last_used_idx) {
+            if (*used_idx_ptr == avail_idx) {
                 if (base.irq_id != 0) ack_isr();
                 return true;
             }
         }
 
         if (base.irq_id != 0 && !irq_wait_broken) {
-            bool irq_err = false;
             for (uint32_t tries = 0; tries < 200u; ++tries) {
                 const int32_t r = usr::ring_call(
                     ring, usr::make_sqe(abi::OpCode::kIrqWait, base.irq_id, 0, 0, 10u, 108));
@@ -126,25 +126,23 @@ struct VirtioBlkDev {
                     ++base.irq_wakeups;
                 }
                 blk_mb();
-                if (*used_idx_ptr != last_used_idx) {
+                if (*used_idx_ptr == avail_idx) {
                     if (r == 0) {
                         irq_wait_broken = true;
                     }
                     ack_isr();
                     return true;
                 }
-                if (r < 0) {
-                    irq_err = true;
-                    break;
-                }
+                if (r < 0) break;
+                ack_isr();
             }
-            ack_isr();
-            if (!irq_err) return false;
         }
 
-        for (uint32_t spins = 0; spins < 2000000u; ++spins) {
+        // A shared PCI line can wake us repeatedly for another device.
+        // Exhausting the IRQ budget only switches us to polling.
+        for (uint32_t spins = 0; spins < 65536u; ++spins) {
             blk_mb();
-            if (*used_idx_ptr != last_used_idx) {
+            if (*used_idx_ptr == avail_idx) {
                 if (base.irq_id != 0) ack_isr();
                 return true;
             }
@@ -152,8 +150,19 @@ struct VirtioBlkDev {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 110));
             }
         }
+        // A spin count is not a disk timeout. Give slow writes up to
+        // another two seconds without monopolizing the CPU.
+        const auto sleep = usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10u, 111);
+        for (uint32_t ticks = 0; ticks < 200u && *used_idx_ptr != avail_idx; ++ticks) {
+            while (usr::ring_call(ring, sleep) == abi::kErrAgain) {}
+            blk_mb();
+        }
         if (base.irq_id != 0) ack_isr();
-        return *used_idx_ptr != last_used_idx;
+        if (*used_idx_ptr == avail_idx) return true;
+        // A late completion must never be mistaken for the next request.
+        // Stop accepting I/O until the device is reinitialized.
+        ready = false;
+        return false;
     }
 };
 
@@ -212,12 +221,8 @@ bool vblk_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t 
     blk_mb();
     d->notify_queue0();
 
-    if (!d->wait_completion(ring, used_idx_ptr)) {
-        d->last_used_idx = *used_idx_ptr;
-        return false;
-    }
+    if (!d->wait_completion(ring, used_idx_ptr)) return false;
     blk_mb();
-    d->last_used_idx = *used_idx_ptr;
     return *stat == 0;
 }
 
@@ -265,17 +270,8 @@ bool vblk_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs
     blk_mb();
     d->notify_queue0();
 
-    const uint16_t target_used = static_cast<uint16_t>(d->last_used_idx + static_cast<uint16_t>(count));
-    for (uint32_t wait_iter = 0; *used_idx_ptr != target_used; ++wait_iter) {
-        if (wait_iter >= 64u || !d->wait_completion(ring, used_idx_ptr)) {
-            d->last_used_idx = *used_idx_ptr;
-            return false;
-        }
-        blk_mb();
-        d->last_used_idx = *used_idx_ptr;
-        if (static_cast<int16_t>(d->last_used_idx - target_used) >= 0) break;
-    }
-    d->last_used_idx = *used_idx_ptr;
+    if (!d->wait_completion(ring, used_idx_ptr)) return false;
+    blk_mb();
     bool all_ok = true;
     for (size_t i = 0; i < count; ++i) {
         const uint32_t s_off = d->buf_off + 0x300u + static_cast<uint32_t>(i);
@@ -322,12 +318,8 @@ bool vblk_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* ou
     blk_mb();
     d->notify_queue0();
 
-    if (!d->wait_completion(ring, used_idx_ptr)) {
-        d->last_used_idx = *used_idx_ptr;
-        return false;
-    }
+    if (!d->wait_completion(ring, used_idx_ptr)) return false;
     blk_mb();
-    d->last_used_idx = *used_idx_ptr;
     if (*stat != 0) return false;
 
     const size_t copy_len = len > 512 ? 512 : len;
@@ -377,12 +369,8 @@ bool vblk_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
     blk_mb();
     d->notify_queue0();
 
-    if (!d->wait_completion(ring, used_idx_ptr)) {
-        d->last_used_idx = *used_idx_ptr;
-        return false;
-    }
+    if (!d->wait_completion(ring, used_idx_ptr)) return false;
     blk_mb();
-    d->last_used_idx = *used_idx_ptr;
     return *stat == 0;
 }
 
