@@ -2387,7 +2387,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         } else {
                                             reply_status = abi::kErrNoMem;
                                         }
-                                    } else if (run_tcp_http_loopback()) {
+                                    } else if (port == 80 && run_tcp_http_loopback()) {
+                                        // Only the built-in HTTP endpoint can connect without
+                                        // a listener. Other clients may retry after announce.
                                         table[id].state = ConnState::kEstablished;
                                         table[id].seq += 1;
                                     } else {
