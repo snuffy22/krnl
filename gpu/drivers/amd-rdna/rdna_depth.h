@@ -13,6 +13,8 @@ struct Device;
 // host pointer into the VRAM heap. The private tile offset is BAR-relative.
 bool depth_convert(Device& d, const gpu::pipe::Surface& zs, uint32_t tiled_offset,
                    const DepthLayout& layout, bool store);
+bool packed_blit(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src,
+                 const gpu::pipe::Blit& b, const gpu::pipe::BlitSpan& x, const gpu::pipe::BlitSpan& y);
 bool depth_fill(Device& d, const gpu::pipe::Surface& zs, uint32_t value, uint32_t mask);
 
 // The render arena's first tiles can stay resident across draws. The caller
@@ -33,6 +35,40 @@ bool depth_resolve_host(Device& d, uintptr_t start, uint64_t size);
 namespace depth {
 
 enum class OpKind { kLoad, kStore, kFill };
+
+inline void unpack24(gpu::shader::Module& m, uint32_t value, uint32_t tmp) {
+    using namespace gpu::shader;
+    const auto imm = [&](uint32_t n) { return msrc(m.imm_u(n, 0, 0, 0)); };
+    const auto reg = [](uint32_t r) { return rdst(r, 1); };
+    // For n > 0, n/(2^24-1) lies more than half an ulp and at
+    // most one ulp above the exactly representable n*2^-24.
+    // Use the next float to avoid reciprocal approximation.
+    m.emit(Op::kUMin, reg(tmp), rsrc(value), imm(1));
+    m.emit(Op::kU2F, reg(value), rsrc(value));
+    m.emit(Op::kMul, reg(value), rsrc(value), imm(0x33800000)); // 2^-24
+    m.emit(Op::kIAdd, reg(value), rsrc(value), rsrc(tmp));
+}
+
+inline void pack24(gpu::shader::Module& m, uint32_t value, uint32_t tmp, uint32_t col, uint32_t row) {
+    using namespace gpu::shader;
+    const auto imm = [&](uint32_t n) { return msrc(m.imm_u(n, 0, 0, 0)); };
+    const auto reg = [](uint32_t r) { return rdst(r, 1); };
+    // Round z*(2^24-1) to nearest, ties upward. Split 2^24*z
+    // into an integer and a fraction before subtracting z to avoid
+    // rounding the product twice. For z >= .5 the fraction is zero.
+    const auto half = imm(0x3f000000);
+    m.emit(Op::kMax, reg(value), rsrc(value), imm(0));
+    m.emit(Op::kMin, reg(value), rsrc(value), imm(0x3f800000));
+    m.emit(Op::kMul, reg(tmp), rsrc(value), imm(0x4b800000)); // 2^24
+    m.emit(Op::kF2U, reg(col), rsrc(tmp));
+    m.emit(Op::kFract, reg(tmp), rsrc(tmp));
+    m.emit(Op::kAdd, reg(tmp), rsrc(tmp), neg(half));
+    m.emit(Op::kSge, reg(tmp), rsrc(tmp), rsrc(value));
+    m.emit(Op::kSgt, reg(row), rsrc(value), half);
+    // True predicates are all ones, i.e. -1.
+    m.emit(Op::kISub, reg(value), rsrc(col), rsrc(tmp));
+    m.emit(Op::kIAdd, reg(value), rsrc(value), rsrc(row));
+}
 
 // One workgroup covers an 8x8 Morton block for conversion, a linear span
 // for clears. Slots 0 and 1 are the linear and tiled surfaces, 2 and 3
@@ -151,30 +187,10 @@ inline bool build(gpu::shader::Module& m, OpKind kind, bool packed, bool wide = 
             m.emit(Op::kU2F, reg(value), rsrc(value));
             m.emit(Op::kMul, reg(value), rsrc(value), imm(0x37800080)); // 1 / 65535
         } else if (packed && !store) {
-            // For n > 0, n/(2^24-1) lies more than half an ulp and at
-            // most one ulp above the exactly representable n*2^-24.
-            // Use the next float to avoid reciprocal approximation.
             m.emit(Op::kAnd, reg(value), rsrc(value), imm(0xffffff));
-            m.emit(Op::kUMin, reg(tmp), rsrc(value), imm(1));
-            m.emit(Op::kU2F, reg(value), rsrc(value));
-            m.emit(Op::kMul, reg(value), rsrc(value), imm(0x33800000)); // 2^-24
-            m.emit(Op::kIAdd, reg(value), rsrc(value), rsrc(tmp));
+            unpack24(m, value, tmp);
         } else if (packed) {
-            // Round z*(2^24-1) to nearest, ties upward. Split 2^24*z
-            // into an integer and a fraction before subtracting z to avoid
-            // rounding the product twice. For z >= .5 the fraction is zero.
-            const auto half = imm(0x3f000000);
-            m.emit(Op::kMax, reg(value), rsrc(value), imm(0));
-            m.emit(Op::kMin, reg(value), rsrc(value), imm(0x3f800000));
-            m.emit(Op::kMul, reg(tmp), rsrc(value), imm(0x4b800000)); // 2^24
-            m.emit(Op::kF2U, reg(col), rsrc(tmp));
-            m.emit(Op::kFract, reg(tmp), rsrc(tmp));
-            m.emit(Op::kAdd, reg(tmp), rsrc(tmp), neg(half));
-            m.emit(Op::kSge, reg(tmp), rsrc(tmp), rsrc(value));
-            m.emit(Op::kSgt, reg(row), rsrc(value), half);
-            // True predicates are all ones, i.e. -1.
-            m.emit(Op::kISub, reg(value), rsrc(col), rsrc(tmp));
-            m.emit(Op::kIAdd, reg(value), rsrc(value), rsrc(row));
+            pack24(m, value, tmp, col, row);
             m.emit(Op::kLdG, reg(tmp), rsrc(linear));
             m.emit(Op::kAnd, reg(tmp), rsrc(tmp), imm(0xff000000));
             m.emit(Op::kOr, reg(value), rsrc(value), rsrc(tmp));

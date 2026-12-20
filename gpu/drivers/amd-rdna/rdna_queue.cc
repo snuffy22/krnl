@@ -103,6 +103,7 @@ void snapshot(Device& d, Queue& q) {
 // Abort this queue on timeout. Never reuse the writeback or retry a
 // potentially non-idempotent dispatch, even if RESET_WAVES times out.
 void stop(Device& d, Queue& q, bool drain) {
+    if (!drain && d.gart.active) d.base.hw_lost = true;
     q.ready = false;
     const uint32_t saved = d.read(d.regs.grbm_gfx_cntl);
     d.write(d.regs.grbm_gfx_cntl, kMec1);
@@ -111,7 +112,7 @@ void stop(Device& d, Queue& q, bool drain) {
     if (drain) wr(d, kDequeue, 1); // DRAIN_PIPE
     if (!drain || !d.wait(d.regs.cp(kActive), 1, 0, 100000)) {
         wr(d, kDequeue, 2); // RESET_WAVES
-        d.wait(d.regs.cp(kActive), 1, 0, 100000);
+        if (!d.wait(d.regs.cp(kActive), 1, 0, 100000) && d.gart.active) d.base.hw_lost = true;
     }
     d.write(d.regs.grbm_gfx_cntl, saved);
     d.write(d.regs.mec_cntl, d.regs.mec_halt);

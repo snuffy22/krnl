@@ -139,6 +139,7 @@ void set_pair(Device& d, uint32_t reg, uint64_t addr) {
 }
 
 void halt(Device& d, GfxRing& r, bool completed) {
+    if (!completed && d.gart.active) d.base.hw_lost = true;
     r.ready = false;
     const uint32_t saved = d.read(d.regs.grbm_gfx_cntl);
     d.write(d.regs.grbm_gfx_cntl, 0);
@@ -484,7 +485,7 @@ static bool submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count, b
     if (clear_state) { s(pm4_type3(0x12, 1)); s(0); } // CLEAR_STATE
     if (data) {
         // Confirm each ME write before the next write, acquire or release.
-        const uint64_t mc = d.mc + (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram) + off;
+        const uint64_t mc = d.buffer_address(off);
         s(pm4_type3(0x37, count - 1));
         s((5u << 8) | (1u << 20)); // memory, WR_CONFIRM
         s(static_cast<uint32_t>(mc)); s(static_cast<uint32_t>(mc >> 32));
@@ -522,7 +523,7 @@ bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t 
 // without touching a staging buffer or transferring zeros across PCIe.
 static bool dma(Device& d, GfxRing& r, uint64_t off, uint64_t stage_mc, uint32_t bytes, bool download, bool clear) {
     if (!bytes || bytes > (clear ? kGfxClearBytes : kGfxStageBytes) || !d.gpu_range(off, bytes)) return false;
-    const uint64_t mc = d.mc + (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram) + off;
+    const uint64_t mc = d.buffer_address(off);
     const uint64_t src = download ? mc : clear ? 0 : stage_mc;
     const uint64_t dst = download ? stage_mc : mc;
     const uint32_t cmd[] = {pm4_type3(kPm4DmaData, 6), (1u << 31) | (clear ? 2u << 29 : 0u),

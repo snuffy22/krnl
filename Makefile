@@ -1804,7 +1804,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
 	$(ABI_HDRS) user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
-RDNA_SRCS := driver rdna_device rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
+RDNA_SRCS := driver rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 
 FB_DRV_OBJS := \
@@ -1966,7 +1966,7 @@ $(USER_DIR)/fb_r600_%.o: gpu/drivers/amd-r600/%.cc $(R600_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-RDNA_HDRS := gpu/drivers/common/raster.h $(wildcard gpu/drivers/amd-rdna/*.h) gpu/drivers/common/wc_read.h gpu/drivers/common/linear_blit.h gpu/drivers/common/pm4.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/amd_fw.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h
+RDNA_HDRS := gpu/drivers/common/host_bindings.h gpu/drivers/common/raster.h $(wildcard gpu/drivers/amd-rdna/*.h) gpu/drivers/common/wc_read.h gpu/drivers/common/linear_blit.h gpu/drivers/common/pm4.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/amd_fw.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h
 
 $(USER_DIR)/fb_rdna_%.o: gpu/drivers/amd-rdna/%.cc $(RDNA_HDRS)
 	@mkdir -p $(dir $@)

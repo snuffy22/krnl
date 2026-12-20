@@ -112,6 +112,10 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     text(" gfx=");
     text(d.graphics_info);
     if (d.isa == Isa::kGfx103) text(d.native_msaa ? " msaa=1" : " msaa=0");
+    if (d.gart.supported) {
+        text(d.base.hw_sys_map && !self->hw_lost ? " shm=1" : " shm=0");
+        hex(" shm_maps=", d.gart.mapped);
+    }
     hex(" mem_mib=", d.read(d.regs.memsize));
     hex(" psp_boot=", psp(35));
     hex(" psp_cmd=", psp(64));
@@ -435,6 +439,10 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
         return nullptr;
     d.ring = &ring;
     d.isa = chip.isa;
+#if defined(__x86_64__)
+    d.gart.supported = chip.id == abi::kPciDevAmdNavi23;
+    d.gart.bdf = abi::pci_encode_bdf(p.bus, p.slot, p.func);
+#endif
     d.apu = chip.apu;
     d.vram = abi::pci_bar_va(p, 0);
     d.mmio = abi::pci_bar_va(p, 5);

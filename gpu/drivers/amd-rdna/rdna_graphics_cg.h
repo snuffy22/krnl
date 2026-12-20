@@ -46,6 +46,7 @@ struct PixelKey {
     uint8_t targets = 1; // bound colour targets for Module::color0_all
     bool dual_source = false; // export the second blend source as MRT1
     bool single_level = false; // no mip selection for implicit samples
+    bool stencil_copy = false; // internal raw stencil result in MRTZ.y
     bool operator==(const PixelKey&) const = default;
 };
 

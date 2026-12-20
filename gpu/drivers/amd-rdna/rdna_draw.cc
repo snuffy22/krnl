@@ -127,6 +127,8 @@ struct Stream {
     static constexpr uint32_t user_sgprs(uint32_t n) { return ((n & 31u) << 1) | ((n >> 5) << 27); }
 
     void vertex10(const DrawState& d) {
+        if (d.border_mc) ctx(0x28080, {static_cast<uint32_t>(d.border_mc >> 8),
+                                      static_cast<uint32_t>(d.border_mc >> 40)}); // TA_BC_BASE_ADDR[_HI]
         if ((d.tess && d.tess_rings_init) || (d.gs && d.gs_rings_init)) {
             (*this)(pm4_type3(0x46, 1));
             (*this)(0x0fu | (4u << 8)); // EVENT_WRITE VS_PARTIAL_FLUSH

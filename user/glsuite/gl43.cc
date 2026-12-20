@@ -2119,6 +2119,21 @@ void compute_votes() {
     Buffer b(want.n);
     b.bind(0), dispatch(p, kGroups), holds("word", b, want);
     glDeleteProgram(p);
+
+    // A 4.6 context must also accept the core names without an extension directive.
+    if (limit(GL_MAJOR_VERSION) * 10 + limit(GL_MINOR_VERSION) >= 46) {
+        GLuint core = glCreateProgram();
+        attach(core, GL_COMPUTE_SHADER,
+               "layout(local_size_x = 4) in;\n"
+               "layout(std430, binding = 0) buffer B { uint result; };\n"
+               "void main() { bool first = gl_LocalInvocationIndex == 0u;\n"
+               "  bool ok = anyInvocation(first) && !allInvocations(first) && !allInvocationsEqual(first);\n"
+               "  if (first) result = ok ? 460u : 0u; }", "#version 460 core\n");
+        core = link(core);
+        const GLuint expected = 460;
+        b.bind(0), dispatch(core, 1), holds("GLSL 4.60 group vote", b, &expected, 1);
+        glDeleteProgram(core);
+    }
 }
 
 // Texels of floats change places with values of two draws, then the same texture is sampled

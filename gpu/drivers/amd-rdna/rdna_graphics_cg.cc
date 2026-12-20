@@ -186,6 +186,13 @@ struct PixelIo final : FragmentIo {
                 enc.imm(dst + 3, 0);
                 continue;
             }
+            case S::Sem::kHelper:
+                // kLive holds EXEC before whole-quad expansion.
+                enc.smov(isa::kVcc, kLive);
+                enc.imm(dst, 0);
+                enc.v2(isa::Select, dst, isa::kMinusOne, dst);
+                for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
+                continue;
             case S::Sem::kSampleMask:
                 if (out.per_sample && key.samples > 1) {
                     enc.v2_imm(isa::UShr, scratch, 8, ancillary);
@@ -316,6 +323,14 @@ struct PixelIo final : FragmentIo {
             else if (io.sem == S::Sem::kColor1 && enc.target == Isa::kGfx103) second = first + 4 * o;
             else if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = first + 4 * o;
             else return (why = "pixel output semantic"), false;
+        }
+        if (key.stencil_copy) {
+            if (enc.target != Isa::kGfx103 || color[0] == S::kNoRel) return false;
+            out.z_format = 2; // SPI_SHADER_32_GR
+            out.db_control = (1u << 1) | (1u << 9) | (1u << 10); // STENCIL_TEST_VAL_EXPORT_ENABLE, late Z
+            enc.word(0xf8001882u); // EXP MRTZ.y, DONE, VM
+            enc.word(color[0] << 8);
+            return enc.ok;
         }
         if (key.dual_source) {
             if (color[0] == S::kNoRel || second == S::kNoRel || color[1] != S::kNoRel)

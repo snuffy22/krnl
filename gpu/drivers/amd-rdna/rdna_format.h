@@ -38,7 +38,14 @@ bool image_descriptor(Isa isa, const gpu::pipe::Texture& t, uint64_t mc, ImageVi
 void tiled_stencil_descriptor(Isa isa, uint64_t mc, uint32_t width, uint32_t height, uint32_t out[8]);
 // Byte offset of t's base level and whether a single-level linear view can represent it.
 bool image_view(const gpu::pipe::Texture& t, uint64_t& offset, uint64_t& bytes, const char*& why);
-bool sampler_descriptor(Isa isa, const gpu::pipe::TexBinding& b, uint32_t out[4], const char*& why);
+bool sampler_descriptor(Isa isa, const gpu::pipe::TexBinding& b, uint32_t out[4], const char*& why, bool palette = false);
+
+// Mip selection compares squared gradient lengths. MAX_ANISO_RATIO
+// encodes log2(ratio), so subtract twice that exponent from float 1.
+constexpr uint32_t inverse_aniso_squared(uint32_t sampler_word0) {
+    return 0x3f800000u - (((sampler_word0 >> 9) & 7u) << 24);
+}
+
 // Typed V# of a vertex buffer: elements of fmt stride bytes apart from mc, bytes in total. The hardware converts
 // the format, bounds the record index and supplies (0, 0, 0, 1) for absent components.
 bool vertex_descriptor(Isa isa, abi::PipeFmt fmt, uint32_t stride, uint64_t mc, uint64_t bytes, uint32_t out[4], const char*& why);

@@ -78,7 +78,10 @@ struct Compiler : Encoder {
     uint32_t first_temp = FirstTemp;
     uint32_t temp(uint32_t reg, uint32_t lane) const { return first_temp + reg * 4 + lane; }
     uint32_t vs_input(uint32_t i) const { return temp(ir.temps + i, 0); }
-    uint32_t vs_output(uint32_t i) const { return vs_input(static_cast<uint32_t>(ir.inputs.size()) + i); }
+    const uint32_t* output_offsets = nullptr;
+    uint32_t vs_output(uint32_t i) const {
+        return vs_input(ir.inputs.size()) + (output_offsets ? output_offsets[i] : i * 4);
+    }
     uint32_t gs_output(uint32_t i) const { return temp(ir.temps + i, 0); }
     uint32_t tex_ops() const {
         return ir.stage == S::Stage::kCompute ? temp(ir.temps, 0) : vs_output(static_cast<uint32_t>(ir.outputs.size()));
@@ -163,7 +166,7 @@ struct Compiler : Encoder {
         // with its accumulated outputs. Preserve the original live lanes.
         if (gfx11()) ngg_begin(!ir.sbufs.empty(), !ir.samplers.empty());
         else {
-            if (!ir.sbufs.empty()) word(0xbe800404u | 8u << 16); // S_MOV_B64 s[8:9], s[4:5]
+            if (st.so.nbuf || !ir.sbufs.empty()) word(0xbe800404u | 8u << 16); // S_MOV_B64 s[8:9], s[4:5]
             if (!ir.samplers.empty()) word(0xbe800406u | 10u << 16); // S_MOV_B64 s[10:11], s[6:7]
             smov(4, kExec);
         }
@@ -186,6 +189,21 @@ struct Compiler : Encoder {
             return ok;
         }
         smov(kExec, 4);
+        if (st.so.nbuf) {
+            descriptor_from(sbuf_sgpr(), 0);
+            imm(A, st.so.buf[0].stride);
+            mul_lo(A, v(A), 0);
+            for (uint32_t i = 0; i < st.so.ndecl; ++i) {
+                const auto& c = st.so.decl[i];
+                uint32_t o = 0;
+                while (o < ir.outputs.size() && (ir.outputs[o].sem != c.sem || ir.outputs[o].index != c.index)) ++o;
+                if (o == ir.outputs.size()) return false;
+                for (uint32_t j = 0; j < c.count; ++j) {
+                    v2_imm(IAdd, Addr, c.offset + j * 4, A);
+                    buffer(Op::kStG, {}, Addr, vs_output(o) + c.first + j);
+                }
+            }
+        }
         // Clip and cull distances have separate IR indices but share the
         // position exports. Reuse ALU scratch after the final instruction.
         for (uint32_t i = 0; i < 8; ++i)
@@ -815,8 +833,8 @@ struct Compiler : Encoder {
     // The IR mask counts doubles, but the register file and commit() use
     // words. Stage each pair outside v3..6 so crossed swizzles stay intact.
     bool double_alu(const S::Inst& i, const S::OpInfo& info) {
-        if (target != Isa::kGfx103 || (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment) ||
-            tess_tl || gs_gl || i.dst.sat || (i.dst.mask & ~3u)) return false;
+        if (target != Isa::kGfx103 || (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment &&
+            ir.stage != S::Stage::kCompute) || tess_tl || gs_gl || i.dst.sat || (i.dst.mask & ~3u)) return false;
         constexpr uint32_t a = 8, b = 12, c = 14;
         constexpr uint32_t args[] = {a, b, c};
         for (uint8_t k = 0; k < 2; ++k) {
@@ -1068,7 +1086,34 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
     if (out.why) return false;
     bool tex = false;
     for (const auto& i : ir.code) tex |= S::op_info(i.op).cls == S::OpClass::kTex;
-    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + (ir.temps + ir.inputs.size() + ir.outputs.size()) * 4 +
+    // A captured scalar array can otherwise consume two whole vec4
+    // banks (the indexed temporary and its final outputs). Pack unlinked
+    // varyings by the components actually written and captured.
+    uint32_t offsets[S::kMaxIo + 1]{}, words = 0;
+    bool pack = st.so.nbuf && !count && ir.outputs.size() <= S::kMaxIo;
+    if (pack) {
+        for (const auto& i : ir.code)
+            for (const auto& src : i.src) if (src.file == S::File::kOutput) pack = false;
+        for (const auto& o : ir.outputs)
+            if (o.sem != S::Sem::kGeneric && o.sem != S::Sem::kPosition) pack = false;
+    }
+    if (pack) {
+        for (uint32_t n = 0; n < ir.outputs.size(); ++n) {
+            const auto& o = ir.outputs[n];
+            uint32_t width = o.sem == S::Sem::kPosition ? 4 : 1;
+            for (const auto& i : ir.code)
+                if (i.dst.file == S::File::kOutput && i.dst.index == n && i.dst.mask)
+                    while (i.dst.mask >> width) ++width;
+            for (uint32_t i = 0; i < st.so.ndecl; ++i) {
+                const auto& c = st.so.decl[i];
+                if (o.sem == c.sem && o.index == c.index && width < c.first + c.count) width = c.first + c.count;
+            }
+            offsets[n] = words;
+            words += width;
+        }
+        offsets[ir.outputs.size()] = words;
+    } else words = ir.outputs.size() * 4;
+    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + (ir.temps + ir.inputs.size()) * 4 + words +
                                                     (tex ? FragmentIo::kTexRegs : 0u));
     if (regs > 256) return (out.why = "vertex registers"), false;
     uint32_t pos = S::kNoRel, clip_idx[2] = {S::kNoRel, S::kNoRel}, cull_idx[2] = {S::kNoRel, S::kNoRel};
@@ -1124,6 +1169,7 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
         }
     }
     Compiler cg(target, ir, out.code);
+    if (pack) cg.output_offsets = offsets;
     if (!cg.vertex(st, pos, params, count, cc_out[0], cc_out[1], cc_out[2], packed)) {
         out = {};
         out.why = cg.why ? cg.why : "vertex interface";
@@ -1809,6 +1855,7 @@ bool image_dims(S::TexTarget t, ImageDims& out) {
     case S::TexTarget::k2DMSArray: out = {2, 1, 7, -1, false, true}; return true;
     case S::TexTarget::kShadow1D: out = {1, 0, 0, 1, false, false}; return true;
     case S::TexTarget::kShadow2D: case S::TexTarget::kShadowRect: out = {2, 0, 1, 2, false, false}; return true;
+    case S::TexTarget::kShadowCubeArray: out = {3, 1, 3, 5, true, false}; return true;
     case S::TexTarget::kShadowCube: out = {3, 0, 3, 3, true, false}; return true;
     case S::TexTarget::kShadow1DArray: out = {1, 1, 4, 2, false, false}; return true;
     case S::TexTarget::kShadow2DArray: out = {2, 1, 5, 3, false, false}; return true;
@@ -1824,7 +1871,7 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
                        kCurLod = 86, kOff = 87, kImage = 88, kSampler = 96, kScratch = 10, kImageStride = 64;
     ImageDims d;
     const bool offset = S::has_tex_offset(i);
-    if (i.target == S::TexTarget::kBuffer && enc.target == Isa::kGfx103 && is_fs && !offset &&
+    if (i.target == S::TexTarget::kBuffer && enc.target == Isa::kGfx103 && !offset &&
         (i.op == Op::kTxf || i.op == Op::kTxs)) {
         enc.word(0xf4080000u | (kImage << 6) | (sbase >> 1)); // S_LOAD_DWORDX4
         enc.word(0xfa000000u | i.unit * kImageStride);
@@ -1862,11 +1909,42 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     default: return false;
     }
     if (d.ms && sampled) return (why = "msaa texture op"), false;
-    if (d.cube && (i.op == Op::kTxf || i.op == Op::kTxd || i.op == Op::kTxp || (d.layer && i.op == Op::kTxs)))
+    if (d.cube && (i.op == Op::kTxf || i.op == Op::kTxp))
         return (why = "cube texture op"), false;
     if (d.ref >= 0) {
         if (!sampled || (i.op == Op::kTxp && d.ref >= 3)) return (why = "shadow texture op"), false;
         op10 += 8, op11 += 5; // IMAGE_SAMPLE_C*
+    }
+    if (d.cube && i.op == Op::kTxd) {
+        // Project both direction derivatives onto the selected face before
+        // mip selection. For q = sc/(2*ma), dq = (dsc - 2*q*dma)/(2*ma).
+        // Signed axes per face, in +X, -X, +Y, -Y, +Z, -Z order.
+        constexpr int axes[6][2] = {{-3,-2}, {3,-2}, {1,3}, {1,-3}, {1,-2}, {-1,-2}};
+        const auto face = ops + 12, inv = face + 1, q = inv + 1, tmp = q + 2;
+        enc.cube(0, face, ops, ops + 1, ops + 2);
+        enc.cube(3, inv, ops, ops + 1, ops + 2);
+        enc.v2_imm(isa::And, inv, 0x7fffffffu, inv);
+        enc.v1(isa::Rcp, inv, isa::v(inv));
+        for (unsigned k = 0; k < 2; ++k) {
+            enc.cube(k + 1, q + k, ops, ops + 1, ops + 2);
+            enc.v2(isa::Mul, q + k, isa::v(q + k), inv);
+            enc.v2(isa::Add, q + k, isa::v(q + k), q + k);
+        }
+        for (unsigned f = 0; f < 6; ++f) {
+            enc.cmp_imm(isa::FEq, __builtin_bit_cast(uint32_t, float(f)), face);
+            enc.mask(kWaveMask);
+            for (uint32_t g = ops + 4; g <= ops + 8; g += 4) {
+                for (unsigned k = 0; k < 2; ++k) {
+                    const int axis = axes[f][k];
+                    const uint32_t src = g + (axis < 0 ? -axis : axis) - 1;
+                    if (axis < 0) enc.v2_imm(isa::Xor, tmp + k, 0x80000000u, src);
+                    else enc.copy(tmp + k, src);
+                    enc.fma(tmp + k, q + k, g + f / 2, isa::v(tmp + k), !(f & 1));
+                }
+                for (unsigned k = 0; k < 2; ++k) enc.v2(isa::Mul, g + k, isa::v(tmp + k), inv);
+            }
+            enc.smov(isa::kExec, kWaveMask);
+        }
     }
     const uint32_t base = direct_2d ? ops : ops + 12;
     auto emit_img = [&](uint32_t o10, uint32_t o11, bool smp, uint32_t out_r) {
@@ -1880,6 +1958,11 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
             enc.word(base | out_r << 8 | (kImage / 4) << 16 | samp << 21);
         }
         enc.wait_vm();
+        if (d.cube && d.layer && i.op == Op::kTxs) {
+            // GET_RESINFO reports faces. One cube has six array slices.
+            enc.mul_hi_imm(out_r + 2, 0xaaaaaaabu, out_r + 2);
+            enc.v2_imm(isa::UShr, out_r + 2, 2, out_r + 2);
+        }
     };
     auto build_addr = [&](bool mip_mode, uint32_t& coord_start) -> uint32_t {
         uint32_t n = 0;
@@ -1900,13 +1983,14 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
             else enc.copy(r, ops + d.ref);
         }
         if (!mip_mode && i.op == Op::kTxd) {
-            for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 4 + k);
-            for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 8 + k);
+            for (uint32_t k = 0; k < (d.cube ? 2 : d.coords); ++k) enc.copy(at(), ops + 4 + k);
+            for (uint32_t k = 0; k < (d.cube ? 2 : d.coords); ++k) enc.copy(at(), ops + 8 + k);
         }
         coord_start = n;
         if (d.cube) {
             const uint32_t u = at(), vr = at(), id = at();
             enc.cube(3, kScratch, ops, ops + 1, ops + 2); // ma = 2 * max(|x|,|y|,|z|)
+            enc.v2_imm(isa::And, kScratch, 0x7fffffffu, kScratch);
             enc.v1(isa::Rcp, kScratch, isa::v(kScratch));
             enc.cube(1, u, ops, ops + 1, ops + 2); // sc
             enc.cube(2, vr, ops, ops + 1, ops + 2); // tc
@@ -1953,14 +2037,73 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         emit_img(op10, op11, true, dst);
         return enc.ok;
     }
+    auto br_placeholder = [&](uint32_t op10_br, uint32_t op11_br) -> size_t {
+        enc.before_branch();
+        const size_t at = enc.code.size();
+        enc.word(enc.gfx11() ? op11_br : op10_br);
+        return at;
+    };
+    auto patch_br = [&](size_t at) {
+        const size_t fwd = enc.code.size() - at - 1;
+        if (fwd > 32767u) enc.ok = false;
+        else if (at < enc.code.size()) enc.code[at] |= static_cast<uint16_t>(fwd);
+    };
     if (d.ms || gather) { // TG4 always reads the base level
         enc.wait_lgkm();
         uint32_t cs = 0;
         build_addr(false, cs);
+        if (enc.target == Isa::kGfx103 && i.target == S::TexTarget::k2DMS) {
+            // S_BITCMP1_B32 on the linear-plane marker in descriptor word 7.
+            enc.word(0xbf0d0000u | (isa::kZero << 8) | (kImage + 7));
+            const size_t native = br_placeholder(0xbf840000u, 0);
+            if (i.op == Op::kTxs) {
+                enc.v1(isa::Mov, dst, kImage + 4);
+                enc.v1(isa::Mov, dst + 1, kImage + 5);
+                enc.imm(dst + 2, 0);
+                enc.imm(dst + 3, 1);
+            } else {
+                const uint32_t idx = base + 3;
+                enc.mul_lo(idx, kImage + 5, base + 2);
+                enc.v2(isa::IAdd, idx, isa::v(base + 1), idx);
+                enc.mul_lo(idx, kImage + 6, idx);
+                enc.v2(isa::IAdd, idx, isa::v(base), idx);
+                // Invalid coordinates must not address row padding or another sample.
+                enc.cmp(isa::UGt, kImage + 4, base);
+                enc.v2(isa::Select, idx, isa::kMinusOne, idx);
+                enc.cmp(isa::UGt, kImage + 5, base + 1);
+                enc.v2(isa::Select, idx, isa::kMinusOne, idx);
+                enc.v1(isa::Mov, base + 4, kImage + 7);
+                enc.v2_imm(isa::UShr, base + 4, 3, base + 4);
+                enc.cmp(isa::UGt, isa::v(base + 4), base + 2);
+                enc.v2(isa::Select, idx, isa::kMinusOne, idx);
+                enc.word(0xe00ce000u); // BUFFER_LOAD_FORMAT_XYZW IDXEN
+                enc.word(0x80000000u | (kImage / 4) << 16 | dst << 8 | idx);
+                enc.wait_vm();
+                enc.word(0xbf0d0000u | ((isa::kZero + 2) << 8) | (kImage + 7));
+                const size_t rgba = br_placeholder(0xbf850000u, 0);
+                enc.word(0xbf0d0000u | (isa::kOne << 8) | (kImage + 7));
+                const size_t stencil = br_placeholder(0xbf850000u, 0);
+                enc.v2_imm(isa::And, dst, 0xffffffu, dst);
+                enc.v1(isa::U2F, dst, isa::v(dst));
+                enc.v2_imm(isa::Mul, dst, __builtin_bit_cast(uint32_t, 1.f / 16777215.f), dst);
+                enc.copy(dst + 1, dst), enc.copy(dst + 2, dst);
+                enc.imm(dst + 3, 0x3f800000u);
+                const size_t depth_done = br_placeholder(0xbf820000u, 0);
+                patch_br(stencil);
+                enc.v2_imm(isa::UShr, dst, 24, dst);
+                patch_br(depth_done);
+                patch_br(rgba);
+            }
+            const size_t done = br_placeholder(0xbf820000u, 0);
+            patch_br(native);
+            emit_img(op10, op11, sampled, dst);
+            patch_br(done);
+            return enc.ok;
+        }
         emit_img(op10, op11, sampled, dst);
         return enc.ok;
     }
-    // Load mip metadata (ptr[0..1], info, 0) from the unit's upper 16 bytes.
+    // Load mip metadata (ptr[0..1], info, inverse squared anisotropy) from the unit's upper 16 bytes.
     enc.word(0xf4080000u | (kMipPtr << 6) | (sbase >> 1)); // S_LOAD_DWORDX4 s[72:75], s[sbase:sbase+1]
     enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | (table + 48));
     enc.wait_lgkm();
@@ -1976,17 +2119,6 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     auto s_xor = [&](uint32_t sd, uint32_t sa, uint32_t sb) {
         enc.word((enc.gfx11() ? 0x8d000000u : 0x89000000u) | (sd << 16) | (sb << 8) | sa);
     };
-    auto br_placeholder = [&](uint32_t op10_br, uint32_t op11_br) -> size_t {
-        enc.before_branch();
-        const size_t at = enc.code.size();
-        enc.word(enc.gfx11() ? op11_br : op10_br);
-        return at;
-    };
-    auto patch_br = [&](size_t at) {
-        const size_t fwd = enc.code.size() - at - 1;
-        if (fwd > 32767u) enc.ok = false;
-        else if (at < enc.code.size()) enc.code[at] |= static_cast<uint16_t>(fwd);
-    };
     // Sampled ops take the mip path when mip_filter != None (bits 5:4); kTxf/kTxs when has_mip (bit 6).
     s_and_imm(kOff, kMipMeta, sampled ? 0x30u : 0x40u);
     const size_t br_mip = br_placeholder(0xbf850000u, 0xbfa20000u); // S_CBRANCH_SCC1 mip_path
@@ -2001,6 +2133,8 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     enc.word(enc.gfx11() ? 0xf8000000u : 0xfa000000u);
     enc.wait_lgkm();
     s_and_imm(kMipHdr + 7, kMipHdr + 3, 15u); // s83 = max_idx
+    const bool gradients = enc.target == Isa::kGfx103 && sampled &&
+                           (i.op == Op::kTxd || (is_fs && i.op != Op::kTxl));
     auto waterfall = [&](uint32_t v_lod, uint32_t o10, uint32_t o11, bool smp, uint32_t out_r) {
         enc.smov(kExecSave, isa::kExec);
         const size_t loop = enc.code.size();
@@ -2011,14 +2145,25 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         enc.word(0xf40c0000u | (kImage << 6) | (kMipPtr >> 1)); // S_LOAD_DWORDX8 s[88:95], s[72:73], s87 offset:32
         enc.word((kOff << 25) | 32u);
         enc.wait_lgkm();
-        emit_img(o10, o11, smp, out_r);
+        if (gradients) {
+            // Explicit LOD discards the footprint. Preserve derivatives for
+            // anisotropic taps inside each selected single-level descriptor.
+            s_and_imm(kOff, kSampler, 7u << 9);
+            const size_t isotropic = br_placeholder(0xbf840000u, 0); // S_CBRANCH_SCC0
+            emit_img(op10, op11, true, out_r);
+            const size_t done = br_placeholder(0xbf820000u, 0);
+            patch_br(isotropic);
+            emit_img(o10, o11, smp, out_r);
+            patch_br(done);
+        } else emit_img(o10, o11, smp, out_r);
         s_xor(isa::kExec, isa::kExec, kWaveMask);
         enc.repeat(loop);
         enc.smov(isa::kExec, kExecSave);
     };
-    const uint32_t v_lod_f = ops + 19, v_lod0 = ops + 20, v_lod1 = ops + 21, v_frac = ops + 22,
+    const uint32_t v_lod_f = ops + 19,
                    v_c1 = ops + 23, v_tmp = ops + 27;
     if (!sampled) {
+        const uint32_t v_lod0 = ops + 20;
         // kTxf / kTxs: explicit integer LOD; out-of-range LOD returns zero.
         enc.copy(v_lod0, i.op == Op::kTxs ? ops : ops + 4);
         for (uint32_t c = 0; c < 4; ++c) enc.imm(dst + c, 0);
@@ -2035,7 +2180,7 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         patch_br(br_done_single);
         return enc.ok;
     }
-    // Sampled mipmapped op: build coords at base, compute LOD, then sample level(s) via IMAGE_SAMPLE_L(_C)(_O).
+    // Build base coordinates and compute LOD before selecting level descriptors.
     uint32_t mcs = 0;
     const uint32_t lod_slot = base + build_addr(true, mcs);
     const uint32_t d_coords = d.cube ? 2u : d.coords;
@@ -2063,6 +2208,12 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
             }
         }
         enc.v2(isa::Max, v_lod_f, isa::v(v_c1), v_c1 + 1);
+        if (gradients) {
+            // Use the shorter axis, bounded by the requested anisotropy.
+            enc.v2(isa::Min, v_tmp, isa::v(v_c1), v_c1 + 1);
+            enc.v2(isa::Mul, v_lod_f, kMipPtr + 3, v_lod_f);
+            enc.v2(isa::Max, v_lod_f, isa::v(v_tmp), v_lod_f);
+        }
         enc.v1(isa::Log, v_lod_f, isa::v(v_lod_f));
         enc.v2_imm(isa::Mul, v_lod_f, 0x3f000000u, v_lod_f); // * 0.5
         enc.v2(isa::Add, v_lod_f, kMipHdr + 2, v_lod_f); // + sampler lod_bias
@@ -2074,8 +2225,19 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     enc.copy(lod_slot, v_lod_f);
     // Clamp to [0, max_idx] for mip table indexing.
     enc.v1(isa::U2F, v_tmp, kMipHdr + 7);
-    enc.v2(isa::Max, v_frac, isa::kZero, v_lod_f);
-    enc.v2(isa::Min, v_frac, isa::v(v_tmp), v_frac);
+    // Gradient addresses can extend past ops+19. Reuse the source registers
+    // only after packing the address, keeping the clamped LOD above it.
+    const bool repack = gradients && (i.op == Op::kTxd || i.op == Op::kTxb);
+    const uint32_t v_lod0 = repack ? ops : ops + 20, v_lod1 = v_lod0 + 1;
+    const uint32_t v_frac = repack ? ops + 27 : ops + 22;
+    enc.v2(isa::Max, v_lod_f, isa::kZero, v_lod_f);
+    enc.v2(isa::Min, v_frac, isa::v(v_tmp), v_lod_f);
+    if (repack) {
+        s_and_imm(kOff, kSampler, 7u << 9);
+        const size_t isotropic = br_placeholder(0xbf840000u, 0);
+        build_addr(false, mcs);
+        patch_br(isotropic);
+    }
     uint32_t lop10 = offset ? 52u : 36u, lop11 = offset ? 39u : 29u; // IMAGE_SAMPLE_L(_O)
     if (d.ref >= 0) lop10 += 8u, lop11 += 5u; // IMAGE_SAMPLE_C_L(_O)
     // Bit 5 of flags (s79) = trilinear (PipeMipFilter::kLinear == 2).
@@ -2088,18 +2250,19 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     enc.v2(isa::UMin, v_lod0, kMipHdr + 7, v_lod0);
     waterfall(v_lod0, lop10, lop11, true, dst);
     const size_t br_done_near = br_placeholder(0xbf820000u, 0xbfa00000u); // S_BRANCH done
-    // Trilinear: sample floor(v_frac) and min(floor+1, max_idx), lerp by frac.
+    // Trilinear: sample floor(v_frac) and min(floor+1, max_idx), lerp by v_frac.
     patch_br(br_trilin);
-    enc.v1(isa::Floor, v_tmp, isa::v(v_frac));
-    enc.v1(isa::F2U, v_lod0, isa::v(v_tmp));
-    enc.v2(isa::Sub, v_frac, isa::v(v_frac), v_tmp);
+    const uint32_t scratch = repack ? ops + 2 : v_tmp;
+    enc.v1(isa::Floor, scratch, isa::v(v_frac));
+    enc.v1(isa::F2U, v_lod0, isa::v(scratch));
+    enc.v2(isa::Sub, v_frac, isa::v(v_frac), scratch);
     enc.v2(isa::IAdd, v_lod1, isa::kOne, v_lod0);
     enc.v2(isa::UMin, v_lod1, kMipHdr + 7, v_lod1);
     waterfall(v_lod0, lop10, lop11, true, dst);
     waterfall(v_lod1, lop10, lop11, true, v_c1);
     for (uint32_t c = 0; c < 4; ++c) {
-        enc.v2(isa::Sub, v_tmp, isa::v(v_c1 + c), dst + c);
-        enc.fma(dst + c, v_tmp, v_frac, isa::v(dst + c));
+        enc.v2(isa::Sub, scratch, isa::v(v_c1 + c), dst + c);
+        enc.fma(dst + c, scratch, v_frac, isa::v(dst + c));
     }
     patch_br(br_done_single);
     patch_br(br_done_near);

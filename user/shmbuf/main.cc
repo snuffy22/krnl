@@ -21,11 +21,15 @@ using gpu::Vec;
 namespace {
 
 constexpr uint32_t kMiB = 1u << 20;
-int checks, failed;
+int checks;
 
 void check(bool ok, const char* what, long got = 0) {
     ++checks;
-    if (!ok) ++failed, printf("FAIL %s (%ld)\n", what, got);
+    if (!ok) {
+        printf("FAIL %s (%ld) after %d checks\n", what, got, checks);
+        fflush(stdout);
+        exit(1); // Later checks may need a mapping or fence that failed.
+    }
 }
 uint64_t us() { return vki::host_now_us(); }
 
@@ -227,7 +231,6 @@ void busy(const Buf& a, const Buf& b, uint32_t ms) {
 void transfers() {
     Buf a, b, v;
     check(a.make(3 * kMiB) && b.make(3 * kMiB + 100) && v.make(3 * kMiB, false), "buffers");
-    if (failed) return;
     long bad = 0;
     for (uint32_t i = 0; i < 3 * kMiB / 4; ++i) bad += a.p[i] || b.p[i];
     check(!bad, "filled with 0", bad);
@@ -327,7 +330,25 @@ void draws() {
     check(!bad[0], "vertices and indices", bad[0]), check(!bad[1], "constants", bad[1]), check(!bad[2], "texel buffer", bad[2]);
     check(!bad[3], "storage buffer of a draw", bad[3]);
 
+    // Navi 23 compute submissions wait for completion. Exercise retirement
+    // with an asynchronous graphics reader of a shared index buffer instead.
+    if (!strcmp(g_conn.driver, "amd-navi23")) {
+        cb.p[0] = 12345;
+        cmd(GpuCmdOp::kPipeDrawIndexed, abi::PipePrim::kTriangleStrip, 0, 4, 0, 32768, 0);
+        const uint32_t f = fence();
+        ib.close();
+        bool lost = false;
+        check(!passed(f, lost), "draw pending at index buffer close");
+        check(wait(f) && !lost, "draw after index buffer close");
+        copy_image(true, rt, 16, 16, 16, out.handle), finish("retired draw");
+        check(out.p[1] == 12345, "retired draw result");
+        cmd(GpuCmdOp::kPipeSetIndexBuffer, abi::kPipeNone, 0, 2, 0, 0);
+    }
+    // Stream output only needs the vertex stage. The render target can live
+    // outside the CPU aperture on drivers that implement capture in software.
+    cmd(GpuCmdOp::kPipeSetTargets, 0, abi::kPipeNone, 0, 0);
     if (g_conn.pipe.features & abi::kPipeFeatStreamOut) {
+        cmd(GpuCmdOp::kPipeSetRaster, abi::kPipeRsDiscard, 0, 0, 0, 0, 0, 0, f32(1), f32(1), 0);
         for (uint32_t r = 1; r <= 100; ++r) {
             for (uint32_t i = 0; i < 4; ++i) vb.p[i * 5 + 4] = r * 100 + i, out.p[i] = 0;
             cmd(GpuCmdOp::kPipeSetStreamOut, 1, 1, out.handle, 0, 4096, 4, static_cast<uint32_t>(S::Sem::kGeneric), 1u << 8, 0);
@@ -346,7 +367,7 @@ void draws() {
         }
         check(!bad[4], "storage texel buffer, groups from a shared buffer", bad[4]);
     }
-    cmd(GpuCmdOp::kPipeSetTargets, 0, abi::kPipeNone, 0, 0);
+    finish("release targets");
     image_close(rt), vb.drop(), ib.drop(), cb.drop(), tb.drop(), sb.drop(), out.drop(), args.drop();
 }
 
@@ -380,7 +401,9 @@ void close_in_use() {
         out.unmap();
     }
     printf("closed while the GPU was busy: %u of 10\n", early);
-    check(early || !g_conn.pipe.hw_level, "the GPU was busy"), check(!wrong, "results in a buffer that was closed", wrong);
+    if (!strcmp(g_conn.driver, "amd-navi23")) printf("Navi 23 waits for compute completion at submission\n");
+    else check(early || !g_conn.pipe.hw_level, "the GPU was busy");
+    check(!wrong, "results in a buffer that was closed", wrong);
     check(!dirty, "new buffers are filled with 0", dirty), check(!taken, "nobody else writes to them", taken);
     a.drop(), b.drop();
 }
@@ -449,7 +472,7 @@ int hold() {
         vki::host_sleep_ms(500);
     }
     check(!bad, "the pages stay ours", bad);
-    return printf("hold: %d checks, %d failed\n", checks, failed), failed != 0;
+    return printf("hold: %d checks, 0 failed\n", checks), 0;
 }
 
 uint32_t median(Vec<uint32_t>& v) {
@@ -481,7 +504,7 @@ int speed() {
         printf("%8u KiB %24u %12u\n", bytes / 1024, median(up), median(down));
         image_close(t), b.drop();
     }
-    return failed != 0;
+    return 0;
 }
 
 } // namespace
@@ -506,5 +529,5 @@ extern "C" int main(int argc, char** argv) {
     }
     draws(), limits();
     vki::drm_close();
-    return printf("shmbuf: %d checks, %d failed\n", checks, failed), failed != 0;
+    return printf("shmbuf: %d checks, 0 failed\n", checks), 0;
 }

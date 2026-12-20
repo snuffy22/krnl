@@ -3,6 +3,7 @@
 #pragma once
 
 #include "drivers/amd-rdna/rdna_cg.h"
+#include "drivers/amd-rdna/rdna_gart.h"
 #include "drivers/amd-rdna/rdna_queue.h"
 #include "drivers/amd-rdna/rdna_gfx_ring.h"
 #include "drivers/amd-rdna/rdna_graphics_cg.h"
@@ -14,6 +15,8 @@
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/wc_read.h"
 #include "drivers/fb_drv.h"
+
+namespace gpu::sw { struct GeomBatch; }
 
 namespace fb::rdna {
 
@@ -31,6 +34,7 @@ struct ShaderBase {
 
 struct Device {
     FbDev base;
+    Gart gart;
     Queue queue;
     GfxRing gfx;
     GraphicsShaders solid, flat, texture;
@@ -54,12 +58,15 @@ struct Device {
     // Draw-weighted totals for native shaders, in code dwords and VGPRs.
     uint32_t shader_draws = 0, vs_dw = 0, ps_dw = 0, vs_regs = 0, ps_regs = 0;
     uint32_t negative_base_draws = 0, rewritten_indices = 0;
-    uint64_t cs_invocations = 0, gs_invocations = 0, gs_prims = 0, tcs_patches = 0, tes_invocations = 0, prims_generated = 0;
+    uint64_t cs_invocations = 0, gs_invocations = 0, gs_prims = 0, tcs_patches = 0, tes_invocations = 0;
+    uint64_t prims_generated[gpu::shader::kMaxVertexStreams]{}, prims_written[gpu::shader::kMaxVertexStreams]{};
     int64_t ia_verts_adj = 0, ia_prims_adj = 0, vs_inv_adj = 0;
     const char* graphics_info = "offline";
     bool native_msaa = true; // GFX10.3 allocation policy for new textures
-    ComputeShader fill, copy;
-    ComputeShader depth_load[4], depth_store[4], depth_mask, stencil_store_cs[2];
+    ComputeShader fill, copy, stream_cs;
+    gpu::Vec<uint8_t> stream_key;
+    ComputeShader depth_load[4], depth_store[4], depth_mask, depth_blit, stencil_store_cs[2];
+    uint32_t depth_blit_key = 0;
     gpu::pipe::Surface cached_z{}, cached_s{};
     bool z_dirty = false, s_dirty = false;
     uint32_t s_offset = 0;
@@ -89,8 +96,19 @@ struct Device {
     bool high_range(uint64_t off, uint64_t size) const {
         return off >= base.high_start && off < base.high_end && size <= base.high_end - off;
     }
+    // Server offsets follow VRAM. The GPU sees client pages below the framebuffer.
+    uint64_t gpu_address(uint64_t absolute) const {
+        if (gart.active) {
+            const uint64_t relative = absolute - (reinterpret_cast<uintptr_t>(base.pixels) - vram) - gart.first;
+            if (relative < Gart::bytes) return Gart::client_va + relative;
+        }
+        return mc + absolute;
+    }
+    uint64_t buffer_address(uint64_t off) const {
+        return gpu_address(reinterpret_cast<uintptr_t>(base.pixels) - vram + off);
+    }
     bool gpu_range(uint64_t off, uint64_t size) const {
-        return (off < base.vram_bytes && size <= base.vram_bytes - off) || high_range(off, size);
+        return (off < base.vram_bytes && size <= base.vram_bytes - off) || high_range(off, size) || gart.host(off, size);
     }
 
     // Only the exported CPU aperture can contain client host pointers.
@@ -142,6 +160,16 @@ struct Device {
     // Private allocations survive a failed firmware boot or a lost queue.
     uint32_t alloc(uint32_t size, uint32_t align) {
         if (!size || size > bytes || !align || (align & (align - 1))) return 0;
+        // gpu-srv installs vram_take after probe. Once VRAM is exported,
+        // late shader heaps and rings must share its allocator with the GART
+        // and client BOs. Never fall back to the old high-water mark.
+        if (gart.supported && base.vram_take) {
+            const uint64_t origin = reinterpret_cast<uintptr_t>(base.pixels) - vram;
+            const uint64_t pad = (0 - origin) & (align - 1u);
+            uint64_t at = 0;
+            if (!base.vram_take(&base, size + pad, align, at)) return 0;
+            return static_cast<uint32_t>(origin + at + pad);
+        }
         const uint32_t off = (bytes - size) & ~(align - 1);
         if (!off || off < floor) return 0;
         bytes = off;
@@ -149,6 +177,9 @@ struct Device {
     }
 };
 
+bool patch_stream(Device& d, const gpu::pipe::State& st, const gpu::pipe::Draw& draw, const uint8_t* params,
+                  uint32_t nparams, gpu::sw::GeomBatch* batch);
+bool stream_draw(Device& d, const gpu::pipe::State& st, const gpu::pipe::Draw& draw, uint32_t* written);
 const char* attach_compute(Device& d);
 void attach_raster(Device& d);
 // Read completed GPU writes through the WC aperture when available.
@@ -180,7 +211,9 @@ gpu::pipe::Shader* graphics_create(Device& d, const gpu::shader::Module& ir);
 void graphics_destroy(gpu::pipe::Shader* sh);
 // Hardware mode passes VRAM offsets relative to pixels; host addresses otherwise.
 inline uint64_t host_address(const Device& d, uint64_t mem) {
-    return d.base.pipe_draw ? reinterpret_cast<uintptr_t>(d.base.pixels) + mem : mem;
+    if (!d.base.pipe_draw) return mem;
+    if (auto* p = d.gart.host(mem, 1)) return reinterpret_cast<uintptr_t>(p);
+    return reinterpret_cast<uintptr_t>(d.base.pixels) + mem;
 }
 
 } // namespace fb::rdna

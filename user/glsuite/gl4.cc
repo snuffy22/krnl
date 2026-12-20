@@ -347,17 +347,18 @@ void cube_arrays() {
                                   " if (mode < 2) o = textureLod(t, at, float(mode));\n"
                                   " else if (mode == 2) o = textureGrad(t, at, no, no);\n"
                                   " else if (mode == 3) o = vec4(texture(s, at, z - 0.01), texture(s, at, z + 0.01), 0.5, 1);\n"
+                                  " else if (mode == 5) o = textureGrad(t, at, vec3(0, 0, 1), no);\n"
                                   " else o = vec4(textureSize(t, 1), 1) / 8; }");
     glUseProgram(p), glUniform1i(glGetUniformLocation(p, "s"), 1);
     const GLint mode = glGetUniformLocation(p, "mode");
     const auto face = [](int f) { return f % 6 * 5 + 2; };
-    for (int m = 0; m < 5; ++m) {
+    for (int m = 0; m < 6; ++m) {
         glUniform1i(mode, m), clear(), draw(), read();
         for (int f = 0; f < kFaces; ++f) {
             const int y = f / 6 * 8 + 3;
             if (m == 3) expect(face(f), y, 1, 0, 0.5f);
             else if (m == 4) expect(face(f), y, 0.5f, 0.5f, 0.5f);
-            else expect(face(f), y, static_cast<float>(f % 6) / 8, static_cast<float>(f / 6) / 8, m == 1 ? 0.5f : 0.25f);
+            else expect(face(f), y, static_cast<float>(f % 6) / 8, static_cast<float>(f / 6) / 8, (m == 1 || (m == 5 && f % 6 < 4)) ? 0.5f : 0.25f);
         }
     }
     if (has("GL_ARB_texture_view")) { // cubes 1 and 2, the index is clamped to them
@@ -537,6 +538,26 @@ void feedback() {
     glBindBuffer(GL_ARRAY_BUFFER, b), glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, 0, nullptr), glEnableVertexAttribArray(loc);
     glUseProgram(q), clear(), glDrawTransformFeedback(GL_TRIANGLES, fb), read();
     expect(3, 3, 0.5f, 1, 0.25f), expect(12, 12, 0.5f, 1, 0.25f), expect(20, 5, 0, 0, 0), expect(5, 20, 0, 0, 0);
+    // Two draws append into a range with room for two complete records
+    // and half a third. The unused part and both guards must survive.
+    glDisableVertexAttribArray(loc);
+    GLfloat data[] = {7, 7, 7, 7, 7, 7, 7};
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, fb);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(data), data, GL_DYNAMIC_COPY);
+    glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b, 4, 20);
+    GLuint query, written = 0;
+    glGenQueries(1, &query);
+    glEnable(GL_RASTERIZER_DISCARD), glUseProgram(p);
+    glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, query);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArrays(GL_POINTS, 0, 1), glDrawArrays(GL_POINTS, 1, 3);
+    glEndTransformFeedback(), glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &written);
+    glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(data), data);
+    g_ok = g_ok && written == 2 && data[0] == 7 && data[1] == -1 && data[2] == -1 &&
+           data[3] == 0 && data[4] == -1 && data[5] == 7 && data[6] == 7;
+    glDisable(GL_RASTERIZER_DISCARD), glDeleteQueries(1, &query);
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
     glDeleteTransformFeedbacks(1, &fb), glDeleteBuffers(1, &b), glDeleteProgram(p), glDeleteProgram(q);
 }
 

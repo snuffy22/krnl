@@ -509,6 +509,8 @@ void attach_raster(Device& d) {
     if (d.isa == Isa::kGfx103 || d.isa == Isa::kGfx11) {
         d.base.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) {
             auto& dev = *reinterpret_cast<Device*>(self);
+            if (len == 3 && !__builtin_memcmp(key, "shm", 3))
+                return value == 1 && gart_enable(dev);
             if (dev.isa == Isa::kGfx103 && len == 4 && !__builtin_memcmp(key, "msaa", 4)) {
                 if (value > 1) return false;
                 dev.native_msaa = value != 0;

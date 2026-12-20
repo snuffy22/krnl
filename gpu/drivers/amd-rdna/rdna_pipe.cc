@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "drivers/amd-rdna/rdna_device.h"
 #include "drivers/amd-rdna/rdna_depth.h"
+#include "drivers/amd-rdna/rdna_fp64.h"
+#include "drivers/amd-rdna/rdna_stream.h"
 #include "drivers/amd-rdna/rdna_format.h"
 #include "core/mem.h"
+#include "core/util/sw_pipe.h"
+#include "core/util/sw_tess.h"
 #include "core/util/sw_fmt.h"
 #include "core/shader/linear_image.h"
 #include "drivers/common/linear_blit.h"
@@ -27,7 +31,7 @@ struct Program : ShaderBase {
     bool specialize(Isa isa, const S::Module& ir, const P::State& st) {
         if (ir.images.empty()) return true;
         S::LinearImages next;
-        if (!next.plan_views(ir, st.img)) return false;
+        if (!next.plan_views(ir, st.img, true)) return false;
         if (!cs.code.empty() && key == next) return true;
         const bool raw = next.can_lower(ir);
         if (raw) {
@@ -40,6 +44,7 @@ struct Program : ShaderBase {
             TypedImage images[P::kMaxImages]{};
             for (const auto& im : ir.images) {
                 const auto& v = next.views[im.unit];
+                if (v.fmt == abi::PipeFmt::kNone) return false;
                 const auto* f = format_info(v.fmt);
                 const uint32_t bytes = P::fmt_info(v.fmt).bytes;
                 // GFX10 buffer formats end at 32_32_32_32_FLOAT. Reject
@@ -83,10 +88,9 @@ struct Layout {
         // A GPU-only range must never fall through to the host memcpy path.
         const uint64_t off = device ? ptr - reinterpret_cast<uintptr_t>(device->base.pixels) : 0;
         const bool offsets = gpu && device && device->base.pipe_draw;
-        const bool high = offsets && device->high_range(off, size);
-        if (offsets && !high && !device->resident(ptr, size)) return false;
-        if (high && (ptr & 3u)) return false;
-        if (device && !(ptr & 3u) && (high || device->resident(ptr, size))) {
+        const bool direct_only = offsets && !device->resident(ptr, size);
+        if (direct_only && ((ptr & 3u) || !device->gpu_range(off, size))) return false;
+        if (device && !(ptr & 3u) && (direct_only || device->resident(ptr, size))) {
             ranges[i] = {static_cast<uintptr_t>(ptr), static_cast<uint32_t>(size),
                          ptr - device->vram, writes, true};
             return true;
@@ -103,18 +107,32 @@ struct Layout {
         return true;
     }
 
-    uint64_t host(uint64_t mem) const { return device ? host_address(*device, mem) : mem; }
+    // Keep GPU offsets in one address space for alias checks. High VRAM and
+    // shared pages have synthetic addresses here and must always be direct.
+    uint64_t address(uint64_t mem) const {
+        return device && device->base.pipe_draw ? reinterpret_cast<uintptr_t>(device->base.pixels) + mem : mem;
+    }
 
     bool plan(const S::Module& ir, const Program& prog, const P::State& st) {
         if (!reserve(prog.cs)) return false;
         for (const auto& sb : ir.sbufs) {
             if (sb.binding >= P::kMaxStorageBufs) return false;
             const auto& m = st.sbuf[sb.binding];
-            if (!add(sb.binding, host(m.vram), m.size, sb.writes, true)) return false;
+            // Identical direct SSBO views share backing storage. Staged
+            // copies would lose interleaved writes on copy-out.
+            const auto ptr = address(m.vram);
+            Range& dst = ranges[sb.binding];
+            for (const auto& r : ranges)
+                if (r.direct && r.ptr == ptr && r.size == m.size) {
+                    dst = r;
+                    dst.writes = sb.writes;
+                    break;
+                }
+            if (!dst.direct && !add(sb.binding, ptr, m.size, sb.writes, true)) return false;
         }
         for (const auto& im : ir.images) {
             const auto& v = prog.key.views[im.unit];
-            const uint64_t ptr = host(st.img[im.unit].tex.mem.vram);
+            const uint64_t ptr = address(st.img[im.unit].tex.mem.vram);
             if (v.offset > UINTPTR_MAX - ptr ||
                 !add(prog.key.slot[im.unit], ptr + v.offset, v.slice * v.d, im.writes, true)) return false;
             if (prog.typed) ranges[prog.key.slot[im.unit]].fmt = v.fmt;
@@ -122,7 +140,7 @@ struct Layout {
         for (const auto& cb : ir.cbufs) {
             if (cb.binding >= P::kMaxCbufs) return false;
             const auto& c = st.cb[2][cb.binding];
-            const uint64_t ptr = c.cpu ? reinterpret_cast<uintptr_t>(c.cpu) : c.mem.size ? host(c.mem.vram) : 0;
+            const uint64_t ptr = c.cpu ? reinterpret_cast<uintptr_t>(c.cpu) : c.mem.size ? address(c.mem.vram) : 0;
             if (!add(P::kMaxStorageBufs + cb.binding, ptr, c.bytes, false, !c.cpu)) return false;
         }
         if (!ir.samplers.empty()) {
@@ -137,9 +155,9 @@ struct Layout {
                 uint32_t samp[4];
                 const char* why = nullptr;
                 if (!image_view(b.tex, off, bytes, why) || !sampler_descriptor(device->isa, b, samp, why)) return false;
-                const uint64_t ptr = host(b.tex.mem.vram);
+                const uint64_t ptr = address(b.tex.mem.vram);
                 if (!device->resident(ptr, b.tex.mem.size) &&
-                    !(device->base.pipe_draw && device->high_range(b.tex.mem.vram, b.tex.mem.size))) return false;
+                    !(device->base.pipe_draw && device->gpu_range(b.tex.mem.vram, b.tex.mem.size))) return false;
                 const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
                 if (b.tex.samples <= 1 && last > b.tex.base_level) {
                     if (last - b.tex.base_level > 15u) return false;
@@ -164,7 +182,7 @@ struct Layout {
 
 bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const Layout& layout, const P::Dispatch& dp,
             const S::Module* ir = nullptr, const P::State* st = nullptr, const uint32_t* raw_tsharp = nullptr) {
-    if (d.wait_gfx) (void)d.wait_gfx(d);
+    if (d.wait_gfx && !d.wait_gfx(d) && d.gart.active) return false;
     QueueDispatch a{};
     for (unsigned i = 0; i < 3; ++i) {
         const uint32_t n = dp.indirect.size >= 12
@@ -193,7 +211,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
     for (uint32_t i = 0; i < cs.code.size(); ++i) abi::wr_le32(cpu + kCode + i * 4, cs.code[i]);
     for (uint32_t i = 0; i < kBuffers; ++i) {
         const auto& r = layout.ranges[i];
-        const uint64_t addr = (r.direct ? d.mc : table) + r.off;
+        const uint64_t addr = r.direct ? d.gpu_address(r.off) : table + r.off;
         auto* desc = cpu + 16u * i;
         if (r.fmt != abi::PipeFmt::kNone) {
             const auto& f = *format_info(r.fmt);
@@ -222,7 +240,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
             ImageView v;
             uint32_t samp[4];
             const char* why = nullptr;
-            const uint64_t mc = d.mc + (host_address(d, b.tex.mem.vram) - d.vram);
+            const uint64_t mc = d.base.pipe_draw ? d.buffer_address(b.tex.mem.vram) : d.mc + b.tex.mem.vram - d.vram;
             if (!image_descriptor(d.isa, b.tex, mc, v, why) || !sampler_descriptor(d.isa, b, samp, why)) return false;
             uint8_t* dst = itab + 64u * smp.unit;
             for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(dst + 4 * i, v.words[i]);
@@ -255,7 +273,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
                 abi::wr_le32(dst + 48, static_cast<uint32_t>(mip_mc));
                 abi::wr_le32(dst + 52, static_cast<uint32_t>(mip_mc >> 32));
                 abi::wr_le32(dst + 56, flags);
-                abi::wr_le32(dst + 60, 0);
+                abi::wr_le32(dst + 60, inverse_aniso_squared(samp[0]));
             }
         }
     }
@@ -281,7 +299,9 @@ P::Shader* create(FbDev* self, const S::Module& ir) {
     }
     auto* cs = gpu::make<Program>();
     if (!cs) return nullptr;
-    if (ir.images.empty() && !compile_compute(d.isa, ir, cs->cs)) {
+    const S::Module* code = &ir;
+    S::Module lowered;
+    if (ir.images.empty() && (!lower_fp64(d.isa, code, lowered) || !compile_compute(d.isa, *code, cs->cs))) {
         self->pipe_reason = "unsupported compute IR or register pressure";
         gpu::destroy(cs);
         return nullptr;
@@ -417,6 +437,233 @@ bool depth_program(Device& d, ComputeShader& cs, depth::OpKind kind, bool packed
 }
 } // namespace
 
+// Default control shader, triangle domain. Assemble a row per generated
+// triangle. The GPU evaluates all three control points, the domain shader
+// and the final geometry shader, then emits both ordered output streams.
+bool patch_stream(Device& d, const P::State& st, const P::Draw& draw, const uint8_t* params,
+                  uint32_t nparams, gpu::sw::GeomBatch* batch) {
+    const auto& so = st.so;
+    const auto& b = so.buf[0];
+    const auto* te = st.tes_ir;
+    if (d.isa != Isa::kGfx103 || !d.queue.ready || !te || !st.gs_ir || !st.tcs_ir || st.patch_vertices != 3 ||
+        st.cb[P::kStageTcs][0].cpu != reinterpret_cast<const uint8_t*>(st.tess_levels) ||
+        te->domain != S::Domain::kTriangles || te->point_mode || st.gs_ir->gs_in != S::GsPrim::kTriangles ||
+        draw.prim != abi::PipePrim::kPatches || draw.instances != 1 || draw.indexed || draw.count > 3072 ||
+        st.nattrib || st.views != 1 || st.rs.flags & abi::kPipeRsProgPointSize ||
+        so.nbuf != 1 || !so.ndecl || b.stream || !b.stride || ((b.mem.vram | b.stride) & 3) ||
+        !d.gpu_range(b.mem.vram, b.mem.size)) return false;
+    for (const auto& o : st.gs_ir->outputs)
+        if (o.sem != S::Sem::kPosition && o.sem != S::Sem::kGeneric) return false;
+    gpu::tess::Patch patch;
+    if (!gpu::tess::tessellate(te->domain, te->spacing, te->ccw, false, st.tess_levels, st.tess_levels + 4, patch))
+        return false;
+    const uint32_t patches = draw.count / 3, n = patches * (patch.index.size() / 3);
+    if (!n || n > 65536) return false;
+    S::Module ir;
+    ComputeShader cs;
+    uint32_t emits;
+    if (!stream::lower(st, ir, emits, false, params, nparams) || !compile_compute(d.isa, ir, cs)) return false;
+    const uint32_t points = n * emits, stride = 16 * (1 + nparams);
+    const uint32_t start = so.append ? so.vertices[0] : 0;
+    const uint64_t bytes = uint64_t{points} * b.stride;
+    if (points > 65536 || bytes > UINT32_MAX || uint64_t{start} + points > b.mem.size / b.stride) return false;
+    Layout l;
+    l.device = &d;
+    if (!l.reserve(cs) || 64ull * n + uint64_t{points} * stride + 1024 > kArena - l.end) return false;
+    if (!batch) return true;
+    gpu::Vec<uint32_t> rows;
+    if (!rows.resize(n * 16) || !batch->verts.resize(points * stride / 4) ||
+        !batch->spans.push({abi::PipePrim::kPoints, 0, 0, 0, points, st.rs.point_size})) return false;
+    for (uint32_t p = 0, k = 0; p < patches; ++p) {
+        for (uint32_t i = 0; i < patch.index.size(); i += 3, k += 16) {
+            rows[k + 3] = abi::cpu_to_le32(p);
+            for (uint32_t j = 0; j < 3; ++j) {
+                rows[k + j] = abi::cpu_to_le32(draw.first + p * 3 + j);
+                const auto& v = patch.points[patch.index[i + j]];
+                const float xyz[] = {v.u, v.v, 1.f - v.u - v.v, 0.f};
+                for (uint32_t c = 0; c < 4; ++c)
+                    rows[k + 4 + 4 * j + c] = abi::cpu_to_le32(__builtin_bit_cast(uint32_t, xyz[c]));
+            }
+        }
+    }
+    const uint32_t args[] = {abi::cpu_to_le32(n), abi::cpu_to_le32(emits * b.stride), abi::cpu_to_le32(emits * stride), 0};
+    P::Dispatch dp;
+    dp.groups[0] = (n + 63) / 64;
+    if (!l.add(0, l.address(b.mem.vram + uint64_t{start} * b.stride), bytes, true, true) || !l.ranges[0].direct ||
+        !l.add(1, reinterpret_cast<uintptr_t>(rows.data()), n * 64, false) ||
+        !l.add(2, reinterpret_cast<uintptr_t>(batch->verts.data()), points * stride, true) ||
+        !l.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(args), sizeof(args), false) ||
+        !launch(d, cs, ir.local_size, l, dp)) return false;
+    using Q = abi::PipeQueryType;
+    batch->stats.stream[0] = {points, points, points};
+    batch->stats.stat(Q::kIaVertices) = batch->stats.stat(Q::kVsInvocations) = patches * 3;
+    batch->stats.stat(Q::kIaPrims) = batch->stats.stat(Q::kTcsPatches) = patches;
+    batch->stats.stat(Q::kTesInvocations) = patches * patch.points.size();
+    batch->stats.stat(Q::kGsInvocations) = n;
+    batch->stats.stat(Q::kGsPrims) = points;
+    return true;
+}
+
+// Bounded variable-rate point capture. Each stream has an independent
+// descriptor, truncated to whole records, and a GPU-generated count.
+bool point_streams(Device& d, const P::State& st, const P::Draw& draw, uint32_t* written) {
+    const auto& so = st.so;
+    const auto* gs = st.gs_ir;
+    if (!gs || draw.prim != abi::PipePrim::kPoints || draw.indexed || draw.count > 64 || st.nattrib ||
+        !gs->cbufs.empty() || !st.vs_ir->cbufs.empty() || !so.ndecl ||
+        uint64_t{draw.first} + draw.count > UINT32_MAX) return false;
+    S::Module ir;
+    ComputeShader cs;
+    uint32_t emits;
+    if (!stream::lower(st, ir, emits, true) || !compile_compute(d.isa, ir, cs)) return false;
+    Layout l;
+    l.device = &d;
+    if (!l.reserve(cs)) return false;
+    uint32_t room[S::kMaxVertexStreams]{}, seen = 0;
+    for (uint32_t i = 0; i < so.nbuf; ++i) {
+        const auto& b = so.buf[i];
+        const auto s = b.stream;
+        if (s >= S::kMaxVertexStreams || (seen & (1u << s)) || !b.stride || ((b.stride | b.mem.vram) & 3) ||
+            !d.gpu_range(b.mem.vram, b.mem.size) || b.mem.size > UINT32_MAX ||
+            uint64_t{draw.count} * gs->gs_invocations * gs->gs_max_vertices * b.stride > UINT32_MAX) return false;
+        seen |= 1u << s;
+        const uint32_t base = so.append ? so.vertices[s] : 0;
+        const uint32_t cap = b.mem.size / b.stride;
+        if (base >= cap) return false;
+        room[s] = cap - base;
+        if (!l.add(2 + i, l.address(b.mem.vram + uint64_t{base} * b.stride), uint64_t{room[s]} * b.stride, true, true) ||
+            !l.ranges[2 + i].direct) return false;
+    }
+    uint32_t counts[4]{}, ids[64], args[4]{abi::cpu_to_le32(draw.count * 4)};
+    for (uint32_t i = 0; i < draw.count; ++i) ids[i] = abi::cpu_to_le32(draw.first + i);
+    if (!l.add(0, reinterpret_cast<uintptr_t>(counts), sizeof(counts), true) ||
+        !l.add(1, reinterpret_cast<uintptr_t>(ids), draw.count * 4, false) ||
+        !l.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(args), sizeof(args), false)) return false;
+    if (!written) return true;
+    if (!depth_resolve(d) || !launch(d, cs, ir.local_size, l, P::Dispatch{})) return false;
+    for (uint32_t s = 0; s < S::kMaxVertexStreams; ++s) {
+        const auto n = abi::le32_to_cpu(counts[s]);
+        written[s] = n < room[s] ? n : room[s];
+        d.prims_generated[s] += n;
+        d.prims_written[s] += written[s];
+        d.gs_prims += n;
+    }
+    d.ia_verts_adj += draw.count;
+    d.ia_prims_adj += draw.count;
+    d.vs_inv_adj += draw.count;
+    d.gs_invocations += draw.count * gs->gs_invocations;
+    return true;
+}
+
+bool stream_draw(Device& d, const P::State& st, const P::Draw& draw, uint32_t* written) {
+    const auto& so = st.so;
+    const auto& b = so.buf[0];
+    if (d.isa != Isa::kGfx103 || !d.queue.ready || !st.vs_ir || st.tes_ir || st.tcs_ir ||
+        !(st.rs.flags & abi::kPipeRsDiscard) || draw.instances != 1 || !draw.count || draw.count > 65536) return false;
+    if (so.nbuf > 1 || (st.gs_ir && st.gs_ir->gs_invocations > 1)) return point_streams(d, st, draw, written);
+    if ((!st.gs_ir && draw.prim != abi::PipePrim::kPoints) || so.nbuf != 1 || !so.ndecl ||
+        b.stream || !b.stride || ((b.stride | b.mem.vram) & 3) || b.mem.size > UINT32_MAX / 2 ||
+        !d.gpu_range(b.mem.vram, b.mem.size)) return false;
+    const auto& ib = st.ib;
+    const uint32_t step = ib.index_bytes;
+    if (draw.indexed && ((step != 1 && step != 2 && step != 4) ||
+        (uint64_t{draw.first} + draw.count) * step > ib.mem.size ||
+        (!d.gart.host(ib.mem.vram, ib.mem.size) && !d.resident(host_address(d, ib.mem.vram), ib.mem.size)))) return false;
+    S::Module ir;
+    uint32_t emits;
+    // Reuse the executable across the support probe and subsequent draws.
+    // Key the full lowered program, including capture layout and fetch offsets.
+    gpu::Vec<uint8_t> key;
+    if (!stream::lower(st, ir, emits) || uint64_t{emits} * b.stride > UINT32_MAX / 2 ||
+        !S::serialize(ir, key)) return false;
+    auto& cs = d.stream_cs;
+    if (key.size() != d.stream_key.size() || __builtin_memcmp(key.data(), d.stream_key.data(), key.size())) {
+        d.stream_key.clear();
+        cs = {};
+        if (!compile_compute(d.isa, ir, cs)) return false;
+        d.stream_key.swap(key);
+    }
+    Layout l;
+    if (!l.reserve(cs)) return false;
+    l.device = &d;
+    // Direct, aligned attributes only. Prove the last fetch fits before
+    // lowering the vertex byte address to 32-bit shader arithmetic.
+    for (uint32_t k = 0; k < st.nattrib; ++k) {
+        const auto& a = st.attrib[k];
+        if (a.slot >= P::kMaxVertexBuffers || draw.indexed) return false;
+        const auto& vb = st.vb[a.slot];
+        const uint64_t last = uint64_t{draw.first} + draw.count - 1;
+        if (last > UINT32_MAX || last * vb.stride + a.offset + P::fmt_info(a.fmt).bytes > vb.mem.size ||
+            !d.gpu_range(vb.mem.vram, vb.mem.size) || (vb.mem.vram & 3u) ||
+            !l.add(2 + a.slot, l.address(vb.mem.vram), vb.mem.size, false, true)) return false;
+    }
+    for (const auto& cb : ir.cbufs) {
+        if (!cb.binding) continue;
+        const auto& c = st.cb[cb.binding == 1 ? 0 : P::kStageGs][0];
+        const uint64_t ptr = c.cpu ? reinterpret_cast<uintptr_t>(c.cpu) : l.address(c.mem.vram);
+        if (!c.bytes || (!c.cpu && !d.gpu_range(c.mem.vram, c.bytes)) ||
+            !l.add(P::kMaxStorageBufs + cb.binding, ptr, c.bytes, false, !c.cpu)) return false;
+    }
+    if (kArena - l.end < draw.count * 24u + 512u) return false;
+    for (const auto& r : l.ranges)
+        if (r.direct && r.ptr < l.address(b.mem.vram) + b.mem.size && l.address(b.mem.vram) < r.ptr + r.size)
+            return false;
+    if (!written) return true;
+    if (!depth_resolve(d) || (d.wait_gfx && !d.wait_gfx(d))) return false;
+    d.invalidate();
+    gpu::Vec<uint32_t> run, ids;
+    if (!run.reserve(draw.count) || !ids.reserve(draw.count * 6)) return false;
+    const auto* src = draw.indexed ? reinterpret_cast<const uint8_t*>(host_address(d, ib.mem.vram)) : nullptr;
+    const uint32_t cut = ib.restart_index & (step == 1 ? 255u : step == 2 ? 65535u : ~0u);
+    auto flush = [&] {
+        const bool ok = stream::assemble(ids, run.data(), run.size(), draw.prim, st.rs.flags & abi::kPipeRsFlatFirst);
+        run.clear();
+        return ok;
+    };
+    uint32_t vertices = 0;
+    for (uint32_t i = 0; i < draw.count; ++i) {
+        uint32_t v = draw.first + i;
+        if (src) {
+            const auto* p = src + uint64_t{v} * step;
+            v = step == 1 ? *p : step == 2 ? abi::rd_le16(p) : abi::rd_le32(p);
+            if (ib.restart && v == cut) {
+                if (!flush()) return false;
+                continue;
+            }
+            v += static_cast<uint32_t>(draw.base_vertex);
+        }
+        if (!run.push(v)) return false;
+        ++vertices;
+    }
+    if (!flush()) return false;
+    const uint32_t nv = st.gs_ir ? S::gs_prim_vertices(st.gs_ir->gs_in) : 1;
+    const uint32_t count = ids.size() / nv;
+    const uint32_t generated = count * emits;
+    const uint32_t start = so.append ? so.vertices[0] : 0;
+    const uint32_t capacity = b.mem.size / b.stride;
+    const uint32_t room = start < capacity ? capacity - start : 0;
+    *written = generated < room ? generated : room;
+    if (*written) {
+        // Truncate the descriptor to complete records. No partial record
+        // can escape the binding when the final primitive fills the buffer.
+        const uint32_t n = (*written + emits - 1) / emits;
+        const uint32_t args[] = {abi::cpu_to_le32(n), abi::cpu_to_le32(emits * b.stride), 0, 0};
+        if (!l.add(0, l.address(b.mem.vram + uint64_t{start} * b.stride), uint64_t{*written} * b.stride, true, true) ||
+            !l.ranges[0].direct || !l.add(1, reinterpret_cast<uintptr_t>(ids.data()), ids.size() * 4u, false) ||
+            !l.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(args), sizeof(args), false)) return false;
+        P::Dispatch dp;
+        dp.groups[0] = (n + 63) / 64;
+        if (!launch(d, cs, ir.local_size, l, dp)) return false;
+    }
+    d.prims_written[0] += *written;
+    d.prims_generated[0] += generated;
+    d.ia_verts_adj += vertices;
+    d.ia_prims_adj += count;
+    d.vs_inv_adj += vertices;
+    if (st.gs_ir) d.gs_invocations += count, d.gs_prims += generated;
+    return true;
+}
+
 bool depth_convert(Device& d, const P::Surface& zs, uint32_t tiled_offset,
                    const DepthLayout& layout, bool store) {
     Layout l;
@@ -442,6 +689,180 @@ bool depth_convert(Device& d, const P::Surface& zs, uint32_t tiled_offset,
     P::Dispatch dp;
     dp.groups[0] = ((z16 && store ? (zs.width + 1u) / 2u : zs.width) + 7u) / 8u;
     dp.groups[1] = (zs.height + 7u) / 8u;
+    return launch(d, cs, local, l, dp);
+}
+
+// Each lane owns a destination pixel. Keep integer channels in their
+// original representation and merge only the requested depth/stencil bits.
+bool packed_blit(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b,
+                 const P::BlitSpan& x, const P::BlitSpan& y) {
+    using F = abi::PipeFmt;
+    const bool color = b.mask == abi::kPipeBlitColor;
+    const bool dw = dst.fmt == F::kZ32FloatS8X24Uint, sw = src.fmt == F::kZ32FloatS8X24Uint;
+    const bool z = b.mask & abi::kPipeBlitDepth, st = b.mask & abi::kPipeBlitStencil;
+    if (d.isa != Isa::kGfx103 || !d.queue.ready) return false;
+    const bool reduce = b.filter == abi::PipeFilter::kLinear;
+    if (reduce) {
+        // A complete 2:1 mip reduction samples the centers of 2x2 blocks.
+        if (!z || st || src.fmt != dst.fmt || src.width != dst.width * 2 || src.height != dst.height * 2 ||
+            b.src[0] || b.src[1] || b.dst[0] || b.dst[1] ||
+            b.src[2] != int32_t(src.width) || b.src[3] != int32_t(src.height) ||
+            b.dst[2] != int32_t(dst.width) || b.dst[3] != int32_t(dst.height)) return false;
+    } else if (b.filter != abi::PipeFilter::kNearest) return false;
+    const uint32_t db = P::fmt_info(dst.fmt).bytes, sb = P::fmt_info(src.fmt).bytes;
+    uint32_t key;
+    Layout l;
+    if (color) {
+        if ((dst.fmt == F::kR32G32B32A32Uint && src.fmt == F::kR32Uint) ||
+            (dst.fmt == F::kR32G32B32A32Sint && src.fmt == F::kR32Sint)) key = 12;
+        else if (dst.fmt == F::kR16G16B16A16Uint && src.fmt == F::kR16G16Uint) key = 13;
+        else if (dst.fmt == F::kR16G16B16A16Uint && src.fmt == F::kR16Uint) key = 14;
+        else return false;
+        l.device = &d;
+        auto bind = [&](uint32_t i, const P::Surface& s, uint32_t bytes) {
+            const uint32_t row = (s.width * bytes + 3u) & ~3u;
+            const uint64_t size = uint64_t{s.pitch} * (s.height - 1) + row;
+            return !s.tiling && !s.driver_zs && s.layers == 1 && s.samples == 1 &&
+                   s.width && s.width <= 16384 && s.height && s.height <= 16384 &&
+                   !(s.pitch & 3u) && s.pitch >= row && size <= s.mem.size &&
+                   d.resident(s.mem.vram, size) && !(s.mem.vram & 3u) &&
+                   l.add(i, s.mem.vram, size, !i, true);
+        };
+        if (!bind(0, dst, db) || !bind(1, src, sb)) return false;
+    } else {
+        if ((!z && !st) || (!dw && dst.fmt != F::kZ24UnormS8Uint) || (!sw && src.fmt != F::kZ24UnormS8Uint) ||
+            !linear_depth(d, dst, l.ranges[0]) || !linear_depth(d, src, l.ranges[1])) return false;
+        key = reduce ? 15u + dw : 6u * dw + 3u * sw + (z ? (st ? 2u : 0u) : 1u);
+    }
+    const auto& a = l.ranges[0];
+    const auto& src_range = l.ranges[1];
+    if (a.off < src_range.off + src_range.size && src_range.off < a.off + a.size) return false;
+    const uint32_t w = x.p1 - x.p0, h = y.p1 - y.p0;
+    auto& cs = d.depth_blit;
+    if (key != d.depth_blit_key) {
+        cs = {};
+        d.depth_blit_key = key;
+    }
+    if (cs.code.empty()) {
+        using namespace gpu::shader;
+        Module m;
+        m.stage = Stage::kCompute;
+        m.local_size[0] = 64;
+        m.cbuf(0, 4);
+        m.sbuf(0, true);
+        m.sbuf(1, false);
+        const auto id = m.input(Sem::kGlobalId);
+        const Src ix = isrc(id, swz_rep(0)), iy = isrc(id, swz_rep(1));
+        const auto p = [](uint8_t i) { return csrc(0, i / 4, swz_rep(i % 4)); };
+        const auto r = [](uint32_t i) { return rdst(i, 1); };
+        const auto imm = [&](uint32_t v) { return msrc(m.imm_u(v, 0, 0, 0)); };
+        const auto da = m.temp(), sa = m.temp(), v = m.temp(), old = m.temp(), t = m.temp();
+        m.emit(Op::kULt, r(v), ix, p(0));
+        m.emit(Op::kIf, {}, rsrc(v));
+        m.emit(Op::kIMul, r(da), iy, p(2));
+        m.emit(Op::kIAdd, r(da), rsrc(da), p(1));
+        m.emit(Op::kIMul, r(v), ix, imm(db));
+        m.emit(Op::kIAdd, r(da), rsrc(da), rsrc(v));
+        auto axis = [&](uint32_t dst_reg, Src coord, uint8_t base, Src stride) {
+            m.emit(Op::kISub, r(dst_reg), coord, p(base));
+            m.emit(Op::kIAbs, r(dst_reg), rsrc(dst_reg));
+            m.emit(Op::kIMul, r(dst_reg), rsrc(dst_reg), p(base + 2));
+            m.emit(Op::kIAdd, r(dst_reg), rsrc(dst_reg), p(base + 3));
+            m.emit(Op::kUDiv, r(dst_reg), rsrc(dst_reg), p(base + 4));
+            m.emit(Op::kIAdd, r(dst_reg), rsrc(dst_reg), p(base + 1));
+            m.emit(Op::kIMul, r(dst_reg), rsrc(dst_reg), stride);
+        };
+        if (reduce) {
+            m.emit(Op::kIAdd, r(sa), ix, p(14));
+            m.emit(Op::kIMul, r(sa), rsrc(sa), imm(2 * sb));
+            m.emit(Op::kIAdd, r(v), iy, p(15));
+            m.emit(Op::kShl, r(v), rsrc(v), imm(1));
+            m.emit(Op::kIMul, r(v), rsrc(v), p(3));
+        } else {
+            axis(sa, ix, 4, imm(sb));
+            axis(v, iy, 9, p(3));
+        }
+        m.emit(Op::kIAdd, r(sa), rsrc(sa), rsrc(v));
+        Dst store{};
+        store.mask = 1;
+        if (reduce) {
+            // Four 24-bit values and the rounding bias fit in a dword.
+            m.emit(Op::kMov, r(v), imm(dw ? 0 : 2));
+            for (unsigned i = 0; i < 4; ++i) {
+                if (i == 2) m.emit(Op::kIAdd, r(sa), rsrc(sa), p(3));
+                m.emit(Op::kIAdd, r(t), rsrc(sa), imm((i & 1) * sb));
+                m.emit(Op::kLdG, r(old), rsrc(t)).unit = 1;
+                if (dw) {
+                    m.emit(Op::kMax, r(old), rsrc(old), imm(0));
+                    m.emit(Op::kMin, r(old), rsrc(old), imm(0x3f800000));
+                    m.emit(Op::kAdd, r(v), rsrc(v), rsrc(old));
+                } else {
+                    m.emit(Op::kAnd, r(old), rsrc(old), imm(0xffffff));
+                    m.emit(Op::kIAdd, r(v), rsrc(v), rsrc(old));
+                }
+            }
+            if (dw) m.emit(Op::kMul, r(v), rsrc(v), imm(0x3e800000));
+            else {
+                m.emit(Op::kUShr, r(v), rsrc(v), imm(2));
+                m.emit(Op::kLdG, r(old), rsrc(da));
+                m.emit(Op::kAnd, r(old), rsrc(old), imm(0xff000000));
+                m.emit(Op::kOr, r(v), rsrc(v), rsrc(old));
+            }
+            m.emit(Op::kStG, store, rsrc(da), rsrc(v));
+        } else if (color) {
+            if (sb == 2) {
+                m.emit(Op::kAnd, r(t), rsrc(sa), imm(2));
+                m.emit(Op::kShl, r(t), rsrc(t), imm(3));
+                m.emit(Op::kAnd, r(sa), rsrc(sa), imm(~3u));
+            }
+            m.emit(Op::kLdG, r(v), rsrc(sa)).unit = 1;
+            if (sb == 2) {
+                m.emit(Op::kUShr, r(v), rsrc(v), rsrc(t));
+                m.emit(Op::kAnd, r(v), rsrc(v), imm(65535));
+            }
+            m.emit(Op::kMov, rdst(v, 14), msrc(m.imm_u(0, db == 8 ? 65536 : 0, 0, 1)));
+            store.mask = db == 8 ? 3 : 15;
+            m.emit(Op::kStG, store, rsrc(da), rsrc(v));
+        } else {
+            const auto stencil = m.temp();
+            m.emit(Op::kLdG, rdst(v, sw ? 3 : 1), rsrc(sa)).unit = 1;
+            if (st) {
+                if (sw) m.emit(Op::kAnd, r(stencil), rsrc(v, swz_rep(1)), imm(255));
+                else m.emit(Op::kUShr, r(stencil), rsrc(v), imm(24));
+                if (!dw) m.emit(Op::kShl, r(stencil), rsrc(stencil), imm(24));
+            }
+            if (z && !sw) {
+                m.emit(Op::kAnd, r(v), rsrc(v), imm(0xffffff));
+                if (dw) depth::unpack24(m, v, t);
+            } else if (z && !dw) depth::pack24(m, v, t, old, m.temp());
+            if (dw) {
+                if (z) m.emit(Op::kStG, store, rsrc(da), rsrc(v));
+                if (st) m.emit(Op::kIAdd, r(da), rsrc(da), imm(4));
+            }
+            if (!dw || st) {
+                if (!z || !st || dw) {
+                    m.emit(Op::kLdG, r(old), rsrc(da));
+                    m.emit(Op::kAnd, r(old), rsrc(old), imm(dw ? ~255u : z ? 0xff000000u : 0xffffffu));
+                }
+                m.emit(Op::kOr, r(v), rsrc(z && !dw ? v : old), rsrc(st ? stencil : old));
+                m.emit(Op::kStG, store, rsrc(da), rsrc(v));
+            }
+        }
+        m.emit(Op::kEndIf);
+        if (m.failed() || !compile_compute(d.isa, m, cs)) return false;
+    }
+    const auto sx = P::blit_steps(b, 0, x.p0, x.p1, src.width);
+    const auto sy = P::blit_steps(b, 1, y.p0, y.p1, src.height);
+    uint32_t args[16] = {w, y.p0 * dst.pitch + x.p0 * db, dst.pitch, src.pitch,
+                         uint32_t(sx.origin) - x.p0, uint32_t(sx.first), sx.step, sx.rest, sx.div,
+                         uint32_t(sy.origin) - y.p0, uint32_t(sy.first), sy.step, sy.rest, sy.div, x.p0, y.p0};
+    for (auto& word : args) word = abi::cpu_to_le32(word);
+    if (!l.reserve(cs) || !l.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(args), sizeof(args), false) ||
+        !depth_resolve(d)) return false;
+    const uint32_t local[] = {64, 1, 1};
+    P::Dispatch dp;
+    dp.groups[0] = (w + 63) / 64;
+    dp.groups[1] = h;
     return launch(d, cs, local, l, dp);
 }
 
@@ -722,6 +1143,7 @@ const char* attach_compute(Device& d) {
         if (self->hw_cursor_move) self->hw_cursor_move(self, 0, 0, false);
         gfx_ring_stop(dev, dev.gfx);
         queue_stop(dev, dev.queue);
+        gart_stop(dev);
     };
     b.pipe_caps = [](FbDev* self, abi::PipeCaps& c) {
         if (!reinterpret_cast<Device*>(self)->queue.ready) return;

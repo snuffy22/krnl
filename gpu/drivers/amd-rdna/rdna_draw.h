@@ -24,6 +24,7 @@ struct DepthLayout {
 constexpr uint32_t kAttrRingPerSe = 1408u << 10;
 
 struct DrawState {
+    uint64_t border_mc = 0;
     Isa isa = Isa::kGfx103;
     uint64_t color = 0, depth = 0, vs = 0, ps = 0; // MC byte addresses, zero depth is unbound
     uint64_t attr_ring = 0; // GFX11 only

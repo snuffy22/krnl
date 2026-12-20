@@ -246,7 +246,7 @@ struct PipeClient {
     StreamBind so[abi::kPipeMaxStreamBuffers];
     uint32_t nso = 0;
     bool so_append = false;
-    uint32_t so_vertices[shader::kMaxVertexStreams] = {}; // written by software draws
+    uint32_t so_vertices[shader::kMaxVertexStreams] = {}; // shared capture position across hardware and software draws
     Vec<pipe::StreamDecl> so_decls;
     CbBind cb[pipe::kStages][pipe::kMaxCbufs];
     Vec<uint8_t> cb_data[pipe::kStages][pipe::kMaxCbufs];
@@ -1688,8 +1688,12 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     dd.supported &= counts[0] == pc.st.count_samples && counts[1] == pc.st.count_prims && counts[2] == pc.st.count_stats;
     if (!pc.sw_draw) {
         reason_clear(dev);
-        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, dd))
+        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, dd)) {
+            if (pc.st.so.nbuf)
+                for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i)
+                    pc.so_vertices[i] = pc.st.so.vertices[i];
             return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
+        }
         return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
     if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(dev, pc.st))) {
@@ -1698,7 +1702,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     }
     uint64_t* samples = pc.samples_q() ? &pc.samples_q()->sw : nullptr;
     pipe::PrimCount prims;
-    bool count = pc.so_append;
+    bool count = pc.st.so.nbuf != 0;
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i)
         count |= pc.active(abi::PipeQueryType::kPrimsGenerated, i) || pc.active(abi::PipeQueryType::kPrimsWritten, i);
     for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i) count |= pc.active_q[abi::kPipeQueryStatFirst + i] != nullptr;
@@ -1737,6 +1741,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
         if (QueryObj* q = pc.active(abi::PipeQueryType::kPrimsGenerated, i)) q->sw += prims.stream[i].generated;
         if (QueryObj* q = pc.active(abi::PipeQueryType::kPrimsWritten, i)) q->sw += prims.stream[i].written;
         pc.so_vertices[i] += prims.stream[i].vertices;
+        if (pc.st.so.nbuf) pc.st.so.vertices[i] = pc.so_vertices[i];
     }
     for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i)
         if (QueryObj* q = pc.active_q[abi::kPipeQueryStatFirst + i]) q->sw += prims.stats[i];

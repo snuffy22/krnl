@@ -179,7 +179,7 @@ int main() {
     // Unsupported inputs, targets and stages are refused without output.
     assert(!compile_pixel(Isa::kGfx11, bad, {}, ps) && ps.fs.code.empty() && ps.params.empty());
     bad.input(Sem::kHelper);
-    assert(!compile_pixel(Isa::kGfx103, bad, {}, ps) && ps.fs.code.empty() && ps.params.empty());
+    assert(compile_pixel(Isa::kGfx103, bad, {}, ps) && ps.params.size() == 4);
     bad = textured();
     bad.code[0].target = TexTarget::kCube;
     assert(!compile_pixel(Isa::kGfx103, bad, {}, ps) && ps.fs.code.empty());

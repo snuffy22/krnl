@@ -15,7 +15,7 @@ struct LinearImages {
 
     // Assign free buffer slots and validate the linear spans. A backend
     // with typed buffer instructions can use these views directly.
-    bool plan_views(const Module& m, const pipe::Image* images) {
+    bool plan_views(const Module& m, const pipe::Image* images, bool allow_unbound = false) {
         uint32_t used = 0;
         for (const auto& b : m.sbufs) {
             if (b.binding >= 32) return false;
@@ -23,7 +23,9 @@ struct LinearImages {
         }
         for (const auto& im : m.images) {
             const unsigned n = im.unit;
-            if (n >= pipe::kMaxImages || used == UINT32_MAX || !pipe::linear_image(images[n], views[n])) return false;
+            if (n >= pipe::kMaxImages || used == UINT32_MAX) return false;
+            if (allow_unbound && !images[n].tex.mem.size) views[n] = {};
+            else if (!pipe::linear_image(images[n], views[n])) return false;
             slot[n] = static_cast<uint8_t>(__builtin_ctz(~used));
             used |= 1u << slot[n];
         }
@@ -37,6 +39,7 @@ struct LinearImages {
     bool can_lower(const Module& m) const {
         for (const auto& im : m.images) {
             const auto& v = views[im.unit];
+            if (v.fmt == abi::PipeFmt::kNone) continue;
             const auto& f = pipe::fmt_info(v.fmt);
             const bool raw = (f.kind == pipe::kFloat || f.kind == pipe::kSint || f.kind == pipe::kUint) &&
                              f.bytes == 4 * f.comps;
@@ -60,6 +63,11 @@ struct LinearImages {
                 continue;
             }
             const auto& v = views[i.unit];
+            if (v.fmt == abi::PipeFmt::kNone) {
+                // Unbound images return zero and have no side effects.
+                if (i.op != Op::kStImg) out.emit(Op::kMov, i.dst, imm(0));
+                continue;
+            }
             const auto& f = pipe::fmt_info(v.fmt);
             const uint8_t mask = static_cast<uint8_t>((1u << f.comps) - 1);
             const uint8_t binding = slot[i.unit];
