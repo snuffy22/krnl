@@ -263,6 +263,9 @@ void test(const Gen& g) {
         assert(!r.pending_end && !r.overlaps(100, 64) && r.draw_batches == 2);
         // Point lists can batch together. Changing primitive class on the
         // same targets releases them before the following triangles.
+        DrawBatch shader = batch;
+        shader.pixel_shader = 0x10000;
+        assert(!(shader == batch));
         DrawBatch points = batch;
         points.points = true;
         const uint64_t start = consumed;

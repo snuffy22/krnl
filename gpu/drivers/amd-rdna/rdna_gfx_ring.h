@@ -14,6 +14,9 @@ struct DrawBatch {
     uint64_t color, depth;
     uint32_t pitch, width, height, format;
     bool points = false;
+    // On Navi 23, switching fragment programs inside a batch can lose
+    // individual draws when consecutive programs differ in alpha discard.
+    uint64_t pixel_shader = 0;
     bool operator==(const DrawBatch&) const = default;
 };
 

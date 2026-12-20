@@ -1514,7 +1514,8 @@ bool stream_reserve(uint32_t bytes) {
     };
     if (st->stream_pos + bytes > st->stream_bytes) {
         if (sliced) {
-            fence_slice(st->stream_slice);
+            // The final draw may extend across several slices.
+            for (uint32_t s = st->stream_slice; s < kStreamSlices; ++s) fence_slice(s);
             flush_cs();
             st->stream_pos = 0;
             st->stream_slice = 0;
@@ -1533,7 +1534,9 @@ bool stream_reserve(uint32_t bytes) {
             for (uint32_t s = st->stream_slice; s < first_s && s < kStreamSlices; ++s) fence_slice(s);
         }
         for (uint32_t s = first_s; s <= last_s && s < kStreamSlices; ++s) wait_slice(s);
-        st->stream_slice = last_s < kStreamSlices ? last_s : (kStreamSlices - 1u);
+        // Remember the first slice still in use. The draw is submitted
+        // after this reservation, so none of its slices can be fenced yet.
+        st->stream_slice = first_s;
     }
     return true;
 }

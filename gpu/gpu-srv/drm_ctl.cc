@@ -308,6 +308,11 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         !(req.flags & (abi::kGemFlagBuffer | abi::kGemFlagScanout | abi::kGemFlag2d | abi::kGemFlagShm)) &&
         !(req.x & (abi::kTexUseDepth | abi::kTexUseScanout)) && tex.samples == 1 &&
         gpu::pipe::fmt_info(tex.fmt).kind != gpu::pipe::kDepth && !tex.driver_layout;
+    // A shader or blit can fall back to software even for sampled-only
+    // textures. Prefer CPU-visible VRAM on hybrid drivers, then spill to
+    // the high heap if the aperture cannot hold the allocation.
+    uint64_t visible = 0;
+    const bool hybrid = dev->pipe_draw_supported && dev->high_write && dev->high_read;
     if (shared) {
         gpusrv::SharedBuf s;
         vram_reap(dev, false);
@@ -317,6 +322,10 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         bo.shared = true, bo.shm_id = s.shm_id, bo.alloc = bo.vram_off = s.off, bo.alloc_sz = s.bytes;
         bo.in_vram = bo.sys = s.off != 0;
         bo.pixels = reinterpret_cast<volatile uint32_t*>(s.cpu);
+    } else if (high_texture && hybrid && !dev->scanout_dma && gpusrv::vram_alloc(dev, aligned, visible, 4096u)) {
+        bo.in_vram = true, bo.alloc = bo.vram_off = visible, bo.alloc_sz = aligned;
+        bo.pixels = dev->pixels + visible / 4u;
+        gpusrv::vram_zero(dev, visible, aligned);
     } else if (const uint64_t addr = high_texture ? high_alloc(dev, aligned) : 0) {
         if (!dev->high_write(dev, addr, nullptr, static_cast<uint32_t>(aligned))) {
             gpu_release(dev, addr, aligned, false, 0);

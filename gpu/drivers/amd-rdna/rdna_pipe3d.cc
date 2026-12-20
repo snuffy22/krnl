@@ -1779,7 +1779,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     // Keep storage writes, queries and feedback reads behind their own fence.
     const auto& color = st.color[0];
     const DrawBatch batch{s.targets[0].mc, s.depth, color.pitch, s.width, s.height, static_cast<uint32_t>(color.fmt),
-                          draw.prim == abi::PipePrim::kPoints};
+                          draw.prim == abi::PipePrim::kPoints, s.ps};
     bool compatible = d.isa == Isa::kGfx103 && pl.samples == 1 && !pl.hw_tess && !pl.hw_gs && pl.ntargets == 1 && color.valid() && !st.count_samples;
     auto aliases = [&](const P::Mem& mem) {
         return mem.size && mem.vram < color.mem.vram + color.mem.size && color.mem.vram < mem.vram + mem.size;
@@ -2539,6 +2539,13 @@ uint64_t pipe_tex_size(FbDev* self, const P::Texture& t) {
     // Storage access requires linear samples from the outset.
     const auto& d = *reinterpret_cast<Device*>(self);
     if (d.isa == Isa::kGfx103 && (!d.native_msaa || (t.use & abi::kTexUseStorage))) return 0;
+    // Stencil blits need software. Converting both packed aspects of two
+    // 8 MiB images during one submission exceeded the IPC deadline on
+    // Navi 23. Keep large sampled pairs linear, with headroom for the blit.
+    constexpr uint64_t maxPackedBytes = 4ull << 20;
+    if (d.isa == Isa::kGfx103 && (t.use & abi::kTexUseSampled) &&
+        (t.fmt == F::kZ24UnormS8Uint || t.fmt == F::kZ32FloatS8X24Uint) &&
+        uint64_t{t.width} * t.height * t.depth * t.samples * P::fmt_info(t.fmt).bytes > maxPackedBytes) return 0;
     const bool ms_t = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::k2DArray ||
                       t.target == abi::PipeTexTarget::k2DMS || t.target == abi::PipeTexTarget::k2DMSArray;
     MsLayout ml;

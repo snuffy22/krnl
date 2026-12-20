@@ -131,7 +131,12 @@ vertex stream.
 * The server allocates linear buffers and single-sample render, depth and
   storage targets from the visible VRAM heap when available. Shader code,
   queues, descriptors, private depth tiles and firmware stay outside it.
+  Sampled textures also prefer CPU-visible VRAM so software draws and
+  blits can access them. When that heap fills, allocations can spill into
+  GPU-only VRAM where software fallback may fail.
   Host pointers are translated to GPU addresses only for validated ranges.
+* A change of fragment program starts a new draw batch even if the target
+  format is unchanged. This avoids losing intermittent alpha-tested draws.
 * The GFX10.x wave32 vertex compiler shares IR validation, arithmetic,
   constant buffers, flow control and register allocation with compute.
   It supports float attributes and current values, exports homogeneous
@@ -310,7 +315,11 @@ does not detach the backend.
 
 GFX10.3 uses native 2×, 4× and 8× MSAA by default for supported
 multisample images. The driver allocates 64 KiB tiles for these images.
-Storage images stay linear. If a draw, clear or blit requires software
+Storage images stay linear. Sampled packed depth/stencil images above
+4 MiB also start linear on GFX10.3. This conservative threshold avoids
+a submission timeout when a stencil blit needs software conversion of
+two large images on Navi 23. It can cost performance on native draws.
+If a draw, clear or blit requires software
 access, the driver copies every layer and sample into linear planes,
 including both aspects of packed depth/stencil images. The image stays
 linear for its remaining lifetime. This transition can be expensive.

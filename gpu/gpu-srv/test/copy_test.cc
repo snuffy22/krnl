@@ -386,6 +386,14 @@ void high_vram(Client& c) {
         return bo.handle && !bo.vram_off && gpusrv::bo_view(&g_card, bo.handle, {mock::g_kernel.files[c.pid]}, v) &&
                v.in_vram && v.high && !v.cpu && v.vram == off;
     };
+    // A hybrid driver needs a CPU mapping even when the high heap is empty.
+    g_card.pipe_draw_supported = [](fb::FbDev*, const P::State&, const P::Draw&) { return false; };
+    const auto hybrid = make();
+    gpusrv::BoView view;
+    check(check_bo(hybrid) && gpusrv::bo_view(&g_card, hybrid.handle, {mock::g_kernel.files[c.pid]}, view) &&
+          view.cpu == vram() + hybrid.vram_off && !view.high, "hybrid texture is CPU-visible");
+    c.close(hybrid.handle);
+    g_card.pipe_draw_supported = nullptr;
     const auto a = make(), b = make(), low = make(), visible = make(), buf = buffer(c, 4096);
     check(unmapped(a, limit) && unmapped(b, limit + 4096) && unmapped(low, limit - 4096), "GPU-only texture offsets");
     check(check_bo(visible) && check_bo(buf), "full high heap falls back to visible memory");
