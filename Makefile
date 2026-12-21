@@ -1718,6 +1718,16 @@ $(USER_DIR)/ext2_tcpdump.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_capturetest.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_df.elf: user/common/fs_space.h $(ABI_HDRS)
 
+# Optional SQLite amalgamation, supplied by the caller. Keep it out of normal images.
+ifneq ($(SQLITE_DIR),)
+SQLITE_CC ?= $(AS) --target=$(USER_TRIPLE) $(USER_AFLAGS) -ffreestanding -fno-pic -fno-pie
+$(USER_DIR)/ext2_sqlitetest.elf: user/sqlitetest/main.c $(SQLITE_DIR)/sqlite3.c $(SQLITE_DIR)/sqlite3.h $(LIBC_LIB) $(USER_LD) Makefile
+	@mkdir -p $(dir $@)
+	$(SQLITE_CC) -O2 -DSQLITE_MAX_MMAP_SIZE=1048576 -Iinclude/libc -Iinclude -I$(SQLITE_DIR) -c $(SQLITE_DIR)/sqlite3.c -o $(USER_DIR)/sqlite3.o
+	$(SQLITE_CC) -O2 -DSQLITE_MAX_MMAP_SIZE=1048576 -Iinclude/libc -Iinclude -I$(SQLITE_DIR) -c $< -o $(USER_DIR)/sqlitetest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libc_crt1.o $(USER_DIR)/sqlitetest.o $(USER_DIR)/sqlite3.o $(LIBC_LIB)
+endif
+
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_$*.o
