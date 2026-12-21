@@ -11,6 +11,7 @@ CMDLINE ?= root=/dev/blk0p2
 
 INTERACTIVE ?= 0
 GUI ?= 0
+BOOT_TOOLS ?= 0
 
 # Terminate the headless wire TCP test in QEMU without requiring a host web server.
 QEMU_USER_NET := user,id=net0
@@ -1671,10 +1672,36 @@ $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	$(if $(RIVR_TARGET),rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@,rm -f $@ && touch $@)
 
-$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+ifneq ($(filter x86:1 x86_64:1,$(ARCH):$(BOOT_TOOLS)),)
+BOOT_TOOLS_ELFS := $(patsubst $(USER_DIR)/%,$(USER_DIR)/boot/%,$(EXT2_BIN_ELFS))
+BOOT_TOOLS_OBJ := $(USER_DIR)/boot-tools.o
+EXT2_BOOT_TOOLS_FLAG := -DKRNL_BOOT_TOOLS
+
+$(USER_DIR)/boot-tools.ext2: $(BOOT_TOOLS_ELFS) Makefile
+	@set -e; stage=$$(mktemp -d "$(USER_DIR)/boot-tools.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	mkdir -p "$$stage/root/bin" "$$stage/root/tmp" "$$stage/root/etc" "$$stage/root/var/log"; \
+	for tool in $(EXT2_TOOLS); do \
+		install -m 755 "$(USER_DIR)/boot/ext2_$$tool.elf" "$$stage/root/bin/$$tool"; \
+	done; \
+	install -m 755 "$(USER_DIR)/boot/hello_rivr.elf" "$$stage/root/bin/hello_rivr"; \
+	printf 'krnl\n' > "$$stage/root/etc/hostname"; \
+	blocks=$$(du -sk "$$stage/root" | cut -f1); \
+	/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d "$$stage/root" "$$stage/disk.ext2" $$((blocks + 2048)); \
+	mv "$$stage/disk.ext2" "$@"
+
+$(BOOT_TOOLS_OBJ): fs/ext2-srv/boot_tools.S $(USER_DIR)/boot-tools.ext2
+	$(AS) --target=$(USER_TRIPLE) -I$(USER_DIR) -c $< -o $@
+endif
+
+$(USER_DIR)/.boot_tools_mode: FORCE
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c fs/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)
+	@echo '$(EXT2_BOOT_TOOLS_FLAG)' | cmp -s - $@ || echo '$(EXT2_BOOT_TOOLS_FLAG)' > $@
+
+$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.boot_tools_mode $(BOOT_TOOLS_OBJ)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) $(EXT2_BOOT_TOOLS_FLAG) -c fs/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(BOOT_TOOLS_OBJ) $(USER_LIB)
 
 $(USER_DIR)/fat-srv.elf: fs/fat-srv/main.cc user/common/fs_space.h fs/fat-srv/exfat.h fs/fat-srv/exfat_write.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
