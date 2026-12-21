@@ -161,9 +161,11 @@ struct Disk {
 
 abi::IoRing g_ring;
 usr::Vec<Disk*> g_disks; // sorted by number
+constexpr uint32_t kUnnumbered = ~0u;
 struct Slot {
     uint32_t number;
     blk::BlkDev* dev;
+    bool detached = false;
 };
 usr::Vec<Slot> g_slots; // persistent controllers, including empty sockets
 OpenTable g_opens;
@@ -489,12 +491,38 @@ bool reserved(uint32_t number) {
     return false;
 }
 
+uint32_t next_number() {
+    uint32_t number = 0;
+    while (find_disk(number) || reserved(number)) ++number;
+    return number;
+}
+
+void register_device(blk::BlkDev* dev) {
+    const uint32_t number = next_number();
+    if (dev->media_ready) {
+        if (!g_slots.push(Slot{number, dev})) {
+            if (dev->release) dev->release(dev, g_ring);
+            return;
+        }
+        if (!dev->media_ready(dev, g_ring, false)) {
+            // Do not leave gaps for unused SATA sockets at boot.
+            if (dev->pci_bdf != blk::kNoPci) g_slots[g_slots.size() - 1].number = kUnnumbered;
+            return;
+        }
+    }
+    add_disk(dev, nullptr, number);
+}
+
 void poll_slots() {
-    for (const Slot& slot : g_slots) {
+    for (Slot& slot : g_slots) {
+        if (slot.detached) continue;
         Disk* disk = find_disk(slot.number);
         const bool ready = slot.dev->media_ready(slot.dev, g_ring, disk != nullptr);
         if (disk && !ready) remove_disk(disk);
-        if (!disk && ready) add_disk(slot.dev, nullptr, slot.number);
+        if (!disk && ready) {
+            if (slot.number == kUnnumbered) slot.number = next_number();
+            add_disk(slot.dev, nullptr, slot.number);
+        }
     }
 }
 
@@ -513,10 +541,10 @@ bool update_disks(bool scan) {
         if (d->dev && d->dev->usb_id && !blk::usb_disk_present(d->dev)) remove_disk(d);
         else ++i;
     }
-    for (size_t i = known; i < devs.size(); ++i) {
-        uint32_t number = 0;
-        while (find_disk(number) || reserved(number)) ++number;
-        add_disk(devs[i], nullptr, number);
+    for (size_t i = known; i < devs.size(); ++i) register_device(devs[i]);
+    if (scan) {
+        for (Slot& slot : g_slots) slot.detached = false;
+        poll_slots();
     }
     return true;
 }
@@ -529,8 +557,28 @@ int32_t detach_disk(uint32_t number) {
     if (g_opens.in_use(number)) return abi::kErrBusy;
     if (!sync_disk(*d)) return abi::kErrIo;
     const uint32_t bdf = d->dev->pci_bdf;
+    if (bdf != blk::kNoPci) {
+        for (const Disk* other : g_disks) {
+            if (other == d || !other->dev || other->dev->pci_bdf != bdf) continue;
+            for (Slot& slot : g_slots) {
+                if (slot.dev != d->dev) continue;
+                slot.detached = true;
+                remove_disk(d);
+                return abi::kErrOk;
+            }
+            return abi::kErrBusy;
+        }
+    }
     remove_disk(d);
     if (bdf == blk::kNoPci) return abi::kErrOk;
+    // Last disk: release every port, including empty and detached sockets.
+    for (size_t i = 0; i < g_slots.size();) {
+        auto* dev = g_slots[i].dev;
+        if (dev->pci_bdf != bdf) { ++i; continue; }
+        g_slots[i] = g_slots[g_slots.size() - 1];
+        g_slots.pop();
+        dev->release(dev, g_ring);
+    }
     char row[8];
     usr::pci_format_bdf(row, bdf);
     return usr::pci_unbind(g_ring, row) >= 0 ? abi::kErrOk : abi::kErrBusy;
@@ -761,6 +809,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
             count = d->parts[i].count;
         }
         if (!found) continue;
+        if (!close && d->dev && d->dev->media_changed && d->dev->media_changed(d->dev)) return abi::kErrIo;
         if (first >= capacity || count > capacity - first) return abi::kErrInval;
         if (op == abi::OpCode::kOpen && d->dev && !d->dev->write_sector && (msg.file_offset & abi::kOpenWrite)) return abi::kErrPerm;
         if (op == abi::OpCode::kOpen) return g_opens.claim(d->number, first, first + count, (msg.file_offset & abi::kOpenExclusive) != 0);
@@ -841,9 +890,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     usr::Vec<blk::BlkDev*> devs;
     g_pid = static_cast<uint32_t>(task_id);
-    blk::probe_blk_all(g_ring, &devs, kMaxControllers, g_pid);
+    const bool fallback = !blk::probe_blk_all(g_ring, &devs, kMaxControllers, g_pid);
     uint8_t* ram = nullptr;
-    if (devs.empty()) {
+    if (fallback) {
         uint64_t va = 0;
         abi::Sqe map = usr::make_sqe(abi::OpCode::kMap, 0, 0, kRamdiskSectors * 512u, abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 107);
         map.aux[0] = reinterpret_cast<uintptr_t>(&va);
@@ -862,12 +911,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 #endif
     (void)g_cache.init_scaled(g_ring, kPageBytes, 5u, kCacheMin, kCacheMax, 8u);
 
-    if (devs.empty()) add_disk(nullptr, ram, 0);
-    for (uint32_t i = 0; i < devs.size(); ++i) {
-        blk::BlkDev* dev = devs[i];
-        if (!dev->media_ready) add_disk(dev, nullptr, i);
-        else if (!g_slots.push(Slot{i, dev}) && dev->release) dev->release(dev, g_ring);
-    }
+    if (fallback) add_disk(nullptr, ram, 0);
+    for (blk::BlkDev* dev : devs) register_device(dev);
 
     static constexpr char kAlias[] = "/disk0", kFirst[] = "/dev/blk0";
     abi::Sqe bind = usr::make_sqe(abi::OpCode::kBind, 0, reinterpret_cast<uintptr_t>(kAlias), sizeof(kAlias) - 1u, 0, 103);

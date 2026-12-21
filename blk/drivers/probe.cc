@@ -52,7 +52,15 @@ struct Finder {
 
     bool full() const {
         size_t n = 0;
-        for (const BlkDev* d : *out) n += d->usb_id == 0;
+        // Several ports of the same PCI function share one controller.
+        for (size_t i = 0; i < out->size(); ++i) {
+            const BlkDev* d = (*out)[i];
+            if (d->usb_id) continue;
+            bool counted = false;
+            if (d->pci_bdf != kNoPci)
+                for (size_t j = 0; j < i; ++j) if ((*out)[j]->pci_bdf == d->pci_bdf) counted = true;
+            if (!counted) ++n;
+        }
         return n >= max;
     }
     bool in_use(uint32_t bdf) const {
@@ -69,6 +77,30 @@ struct Finder {
         if (ours && out->push(d)) return true;
         if (d->release) d->release(d, ring);
         return false;
+    }
+    uint32_t ports(uint32_t bdf) const {
+        uint32_t mask = 0;
+        for (const BlkDev* d : *out) if (d->pci_bdf == bdf) mask |= d->ahci_port;
+        return mask;
+    }
+    bool ahci(uint32_t bdf, AhciProbe mode) {
+        const uint32_t claimed = ports(bdf);
+        abi::PciDevInfo info{};
+        if (usr::pci_map(ring, bdf, &info) != 0 || (info.owner_pid && info.owner_pid != pid)) return false;
+        const size_t first = out->size();
+        if (!probe_ahci_ports(ring, info, *out, mode, claimed)) return false;
+        char row[8];
+        usr::pci_format_bdf(row, bdf);
+        if (!claimed && usr::pci_bind(ring, row, "blk-srv", pid) < 0) {
+            while (out->size() > first) {
+                BlkDev* d = (*out)[out->size() - 1];
+                out->pop();
+                d->release(d, ring);
+            }
+            return false;
+        }
+        for (size_t i = first; i < out->size(); ++i) (*out)[i]->pci_bdf = bdf;
+        return true;
     }
     bool probe(uint32_t bdf, PciProbe driver) {
         abi::PciDevInfo info{};
@@ -95,7 +127,7 @@ struct Finder {
 
 } // namespace
 
-void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid, bool scan) {
+bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid, bool scan) {
     Finder f{ring, out, max, pid};
     if (!scan) {
         usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
@@ -128,6 +160,16 @@ void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
     if (has_pci && !scan) f.probe_rows(pci.data(), kFireWire, false); // its host controller driver starts once only
     if (has_pci) f.probe_rows(pci.data(), kIde, false);
     if (!scan && !f.full()) (void)f.add(probe_floppy_isa(ring), kNoPci);
+
+    // Empty SATA sockets must not displace a boot disk or the fallback ramdisk.
+    const bool found = !out->empty();
+    if (has_pci) usr::for_each_pci_row(pci.data(), [&](const usr::PciRow& r) {
+        if (r.len >= 27 && __builtin_memcmp(r.line + 18, "cls=01:06", 9) == 0 &&
+            (f.ports(r.bdf) || (!f.full() && !f.in_use(r.bdf))))
+            (void)f.ahci(r.bdf, AhciProbe::Empty);
+        return true;
+    });
+    return found;
 }
 
 } // namespace blk
