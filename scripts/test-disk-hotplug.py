@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 #   make ARCH=x86_64 INTERACTIVE=1 && make ARCH=x86_64 DISK_IMG=objs/disk.img objs/disk.img
-#   scripts/test-disk-hotplug.py [xhci|ehci|uhci]-[uas|msc|hub]... [ahci|nvme|virtio|virtio-scsi|lsi|esp|ide]...
+#   scripts/test-disk-hotplug.py [xhci|ehci|uhci]-[uas|msc|hub]... [ahci|ahci-multi|nvme|virtio|virtio-scsi|lsi|esp|ide]...
 #   Without arguments: all that QEMU can do
 
 import os, select, socket, struct, subprocess, sys, tempfile, time
@@ -16,6 +16,7 @@ CONTROLLERS = {'xhci': 'qemu-xhci', 'ehci': 'usb-ehci', 'uhci': 'piix3-usb-uhci'
 USB = ['xhci-uas', 'xhci-msc', 'xhci-hub', 'ehci-uas', 'ehci-msc', 'uhci-msc']
 PCI = {
     'ahci': ['ahci,id=hba', 'ide-hd,bus=hba.0,drive=hd1'],
+    'ahci-multi': ['ahci,id=hba', 'ide-hd,bus=hba.1,drive=hd1', 'ide-hd,bus=hba.4,drive=hd2'],
     'nvme': ['nvme,serial=1,drive=hd1'],
     'virtio': ['virtio-blk-pci,drive=hd1'],
     'virtio-scsi': ['virtio-scsi-pci,id=hba', 'scsi-hd,bus=hba.0,drive=hd1'],
@@ -35,6 +36,7 @@ class Guest:
             '-drive', f'if=pflash,format=raw,readonly=on,file={OVMF}',
             '-drive', f'file={DISK},format=raw,if=none,id=hd0,snapshot=on', '-device', 'virtio-blk-pci,drive=hd0,disable-modern=on',
             '-blockdev', f'driver=file,filename={image},node-name=file1', '-blockdev', 'driver=raw,file=file1,node-name=hd1',
+            *(['-drive', f'file={image}.second,format=raw,if=none,id=hd2'] if devices == PCI['ahci-multi'] else []),
             *[word for d in devices for word in ('-device', d)], '-monitor', f'unix:{monitor},server=on,wait=off',
             '-drive', f'format=raw,file=fat:rw:{ROOT}/build/x86_64-efi/esp',
             '-kernel', f'{ROOT}/build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI', '-append', 'root=/dev/blk0p2'],
@@ -90,12 +92,12 @@ def partition(guest, disk, n):
 
 
 # New data in the first partition of the image, through the guest and back into the second: written when the descriptor is closed
-def copied(guest, disk, image, blocks):
+def copied(guest, disk, image, blocks, skip=0):
     noise = os.urandom(blocks * 4096)
     with open(image, 'r+b') as f:
-        f.seek(partition(guest, disk, 1))
+        f.seek(partition(guest, disk, 1) + skip * 4096)
         f.write(noise)
-    guest.run(f'dd if=/dev/{disk}p1 of=/ext2/copy bs=4096 count={blocks}')
+    guest.run(f'dd if=/dev/{disk}p1 of=/ext2/copy bs=4096 skip={skip} count={blocks}')
     guest.run(f'dd if=/ext2/copy of=/dev/{disk}p2 bs=4096 count={blocks}')
     return content(image, partition(guest, disk, 2), len(noise)) == noise
 
@@ -132,6 +134,28 @@ def test_pci(name, guest, image, check):
     check('memory', free - free_pages(guest) < 4)
 
 
+def test_multi(guest, image, check):
+    def disks():
+        return guest.run('cat /dev/blk0.ctl').count('=ahci-sata')
+
+    check('two disks at boot', disks() == 2)
+    for disk, path in [('blk1', image), ('blk2', image + '.second')]:
+        check(f'{disk} data', copied(guest, disk, path, 64))
+    check('detach first port', detached(guest, 'blk1'))
+    check('controller stays bound', any('cls=01:06' in row and 'drv=blk-srv' in row
+                                        for row in guest.run('cat /dev/pci').splitlines()))
+    # Use a fresh range on the sibling. Its earlier reads should still be cached.
+    check('sibling still usable', disks() == 1 and copied(guest, 'blk2', image + '.second', 64, skip=128))
+    check('reattach first port', found(guest, 'blk1') and copied(guest, 'blk1', image, 64))
+    check('detach second port', detached(guest, 'blk2'))
+    check('first still usable', disks() == 1 and copied(guest, 'blk1', image, 64, skip=128))
+    check('detach last port', detached(guest, 'blk1'))
+    check('controller released', not any('cls=01:06' in row and 'drv=blk-srv' in row
+                                         for row in guest.run('cat /dev/pci').splitlines()))
+    check('rescan both', found(guest, 'blk1') and found(guest, 'blk2') and disks() == 2)
+    check('rescan data', copied(guest, 'blk1', image, 64) and copied(guest, 'blk2', image + '.second', 64))
+
+
 def test(name, directory):
     usb = name not in PCI
     controller, kind = name.split('-') if usb else (name, '')
@@ -139,9 +163,10 @@ def test(name, directory):
     blocks = 64 if controller == 'xhci' else 8
     devices = PCI[name] if not usb else [f'{CONTROLLERS[controller]},id=usb'] + (['usb-hub,id=hub,bus=usb.0,port=1'] if kind == 'hub' else [])
     entries = b''.join(struct.pack('<B3xB3xII', 0, 0x83, 2048 + 8192 * i, 8192) for i in range(2))
-    with open(image, 'wb') as dst:
-        dst.write((bytes(446) + entries).ljust(510, b'\0') + b'\x55\xaa')
-        dst.truncate((2048 + 2 * 8192) * 512)
+    for path in ([image, image + '.second'] if name == 'ahci-multi' else [image]):
+        with open(path, 'wb') as dst:
+            dst.write((bytes(446) + entries).ljust(510, b'\0') + b'\x55\xaa')
+            dst.truncate((2048 + 2 * 8192) * 512)
     failed = []
 
     def check(what, ok):
@@ -150,7 +175,9 @@ def test(name, directory):
 
     guest = Guest(devices, kind, image, directory)
     try:
-        if not usb:
+        if name == 'ahci-multi':
+            test_multi(guest, image, check)
+        elif not usb:
             test_pci(name, guest, image, check)
         for turn in ('unplug', 'detach') if usb else ():
             guest.plug()

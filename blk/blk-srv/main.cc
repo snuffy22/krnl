@@ -556,6 +556,15 @@ int32_t detach_disk(uint32_t number) {
     if (!d->dev->release || (d->dev->pci_bdf == blk::kNoPci && !d->dev->usb_id)) return abi::kErrNotImpl;
     if (g_opens.in_use(number)) return abi::kErrBusy;
     if (!sync_disk(*d)) return abi::kErrIo;
+    // A non-removable port can be released directly. Keep its controller
+    // bound until the last disk goes away.
+    if (d->dev->ahci_port && !d->dev->media_ready) {
+        for (const Disk* other : g_disks) {
+            if (other == d || !other->dev || other->dev->pci_bdf != d->dev->pci_bdf) continue;
+            remove_disk(d);
+            return abi::kErrOk;
+        }
+    }
     const uint32_t bdf = d->dev->pci_bdf;
     if (bdf != blk::kNoPci) {
         for (const Disk* other : g_disks) {

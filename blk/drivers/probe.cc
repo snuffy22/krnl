@@ -116,10 +116,14 @@ struct Finder {
             const PciBlkDriverEntry* exact = nullptr;
             for (const PciBlkDriverEntry& e : kPciBlkDrivers) if (e.vendor == r.vendor && e.device == r.device) exact = &e;
             if (exact) {
-                if (by_id) (void)probe(r.bdf, exact->probe);
+                if (by_id && exact->probe == probe_ahci_pci) (void)ahci(r.bdf, AhciProbe::Active);
+                else if (by_id) (void)probe(r.bdf, exact->probe);
                 return true;
             }
-            for (const ClassDriver& d : drivers) if (__builtin_memcmp(r.line + 18, d.cls, 9) == 0 && probe(r.bdf, d.probe)) break;
+            for (const ClassDriver& d : drivers) {
+                if (__builtin_memcmp(r.line + 18, d.cls, 9) != 0) continue;
+                if (d.probe == probe_ahci_pci ? ahci(r.bdf, AhciProbe::Active) : probe(r.bdf, d.probe)) break;
+            }
             return true;
         });
     }
@@ -154,6 +158,10 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
 
     usr::Vec<char> pci;
     const bool has_pci = usr::read_all(ring, "/dev/pci", pci);
+    if (scan && has_pci) usr::for_each_pci_row(pci.data(), [&](const usr::PciRow& r) {
+        if (f.ports(r.bdf)) (void)f.ahci(r.bdf, AhciProbe::Active);
+        return true;
+    });
     if (has_pci) f.probe_rows(pci.data(), kControllers, true);
     constexpr uint32_t kServiceMs = 10000;
     if ((scan || (has_pci && !f.full())) && usb_disks_attach(ring, scan ? 0u : kServiceMs)) usb_disks_find(out, true);
