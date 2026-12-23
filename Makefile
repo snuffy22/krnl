@@ -2006,7 +2006,7 @@ $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	$(if $(RIVR_TARGET),rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@,rm -f $@ && touch $@)
 
-$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/file_position.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)
@@ -3498,6 +3498,17 @@ $(USER_DIR)/xferbench.elf: $(XFER_OBJS) $(USER_GL_LIBS) $(USER_VK_LIB) $(LIBC_LI
 
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip
+# Rebuild both the module table and its payload when changing or removing the image.
+$(BUILD_DIR)/hal/.live_root: FORCE
+	@mkdir -p $(dir $@)
+	@printf '%s\n' "$(LIVE_ROOT_IMAGE)" | cmp -s - $@ || printf '%s\n' "$(LIVE_ROOT_IMAGE)" > $@
+
+$(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(BUILD_DIR)/hal/.live_root
+ifneq ($(LIVE_ROOT_IMAGE),)
+$(BUILD_DIR)/hal/hal.o: private CXXFLAGS += -DKRNL_LIVE_ROOT=1
+$(BUILD_DIR)/hal/boot_mods.o: private ASFLAGS += -DKRNL_LIVE_ROOT_IMAGE=\"$(LIVE_ROOT_IMAGE)\"
+$(BUILD_DIR)/hal/boot_mods.o: $(LIVE_ROOT_IMAGE)
+endif
 $(BUILD_DIR)/hal/hal.o: private CXXFLAGS += $(BOOT_TOOL_FLAGS)
 $(BUILD_DIR)/hal/boot_mods.o: private ASFLAGS += $(BOOT_TOOL_FLAGS)
 $(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/.interactive_mode

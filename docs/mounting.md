@@ -10,6 +10,7 @@ krnl mounts no disk on its own. At boot only the volume that `root=` names on th
 | `/dev/blk0p2` | this partition (or a whole disk without a partition table, `/dev/blk1`) |
 | `PARTUUID=...` | partition with this ID: the GUID of GPT, or disk signature and number of MBR (`1234abcd-02`), as in `/dev/blk0.parts` |
 | `UUID=...`, `LABEL=...` | ext2, ext3 or ext4 file system with this ID or label, as `blkid` shows them |
+| `bootfs` | Embedded ext2 image, writable in RAM for this boot |
 | `tftp` | `root=` only: the image `ext2-net.img` of the TFTP server, loaded into memory |
 
 `UUID=` and `LABEL=` do not find FAT, exFAT, ISO 9660 and HFS+ volumes: use `PARTUUID=` or the device path for them.
@@ -75,3 +76,14 @@ UTF-16 names, allocation, truncation, failed flushes and checksums, build and ru
 c++ -std=c++20 -Iinclude fs/fat-srv/test/exfat.cc -o /tmp/krnl-exfat-test
 /tmp/krnl-exfat-test
 ```
+
+## Booting with an embedded ext2 image
+
+For a standalone x86_64 kernel, pass the path to an existing ext2 image at build time.
+
+    make ARCH=x86_64 INTERACTIVE=1 LIVE_ROOT_IMAGE=/path/to/root.ext2 build/x86_64-efi/krnl.bzImage
+
+Boot with `root=bootfs`. The ext2 server maps `/boot/live-root.ext2` privately.
+Changes disappear on reboot or kexec. No disk or network server is required.
+Include only files suitable for distribution with the kernel. Omit
+`LIVE_ROOT_IMAGE` on the next build to remove the payload.
