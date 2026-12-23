@@ -74,6 +74,8 @@ inline constexpr uint32_t kDevMapPciDmaKeep  = 16;
 // aux[0]=bdf, from its driver: lets the device do DMA. Only after a reset of the device, which an earlier driver or the firmware
 // may have left running with memory that is in use for something else now. Displays may do DMA from the start.
 inline constexpr uint32_t kDevMapPciDmaOn    = 17;
+// USB server: discover an unbound PCIe xHCI controller. Returns BDF + 1, zero while waiting.
+inline constexpr uint32_t kDevMapPciUsbScan = 21;
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {

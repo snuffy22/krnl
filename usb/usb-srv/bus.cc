@@ -312,7 +312,7 @@ bool is_usb_class(const char* line, size_t len) {
     return false;
 }
 
-bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location) {
+bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location, uint32_t pci = 0) {
     Host* h = hcd ? usr::make<Host>() : nullptr;
     if (!h || !h->connected.resize(hcd->num_ports)) {
         if (hcd) hcd->stop(hcd);
@@ -321,16 +321,20 @@ bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location) {
     }
     for (uint8_t& c : h->connected) c = 0u;
     h->hcd = hcd;
+    h->pci = pci;
     if (hcd->irq_enable && irq) (void)hcd->irq_enable(hcd, irq);
     Host** end = &g_hosts;
-    while (*end) ++h->number, end = &(*end)->next;
+    while (*end) {
+        h->number = (*end)->number + 1u;
+        end = &(*end)->next;
+    }
     *end = h;
     usr::KlogLine(g_ring).s("usb ").u(h->number).s(": ").s(hcd->name).s(" at ").s(location)
         .s(", ports ").u(hcd->num_ports).s(hcd->irq_id ? ", irq " : ", polled, irq ").u(irq);
     return true;
 }
 
-void add_host(uint32_t bdf, uint32_t pid) {
+void add_host(uint32_t bdf, uint32_t pid, bool added = false) {
     abi::PciDevInfo info{};
     if (usr::pci_map(g_ring, bdf, &info) != 0 || (info.owner_pid && info.owner_pid != pid)) return;
     char row[8];
@@ -340,7 +344,8 @@ void add_host(uint32_t bdf, uint32_t pid) {
                 : info.prog_if == kProgIfEhci ? probe_ehci_pci(g_ring, info)
                 : info.prog_if == kProgIfOhci ? probe_ohci_pci(g_ring, info)
                 : info.prog_if == kProgIfUhci ? probe_uhci_pci(g_ring, info) : nullptr;
-    if (!add_controller(hcd, info.irq, row)) (void)usr::pci_unbind(g_ring, row);
+    const bool removable = added || (info.vendor == 0x8086 && info.device == 0x15d4);
+    if (!add_controller(hcd, info.irq, row, removable ? bdf + 1u : 0u)) (void)usr::pci_unbind(g_ring, row);
 }
 
 void platform_hosts(uint32_t kind) {
@@ -372,6 +377,34 @@ void hosts_init(uint32_t pid) {
         }
     }
     if (g_hosts) usb_sleep_ms(g_ring, 100u); // devices show up after the ports have been powered
+}
+
+// The USB-C xHCI can disappear with the last cable. Retire its USB
+// devices before releasing the controller and allow the same BDF to return.
+bool hosts_rescan(uint32_t pid) {
+    for (Host** at = &g_hosts; *at;) {
+        Host* h = *at;
+        if (!h->pci || !h->hcd->gone || !h->hcd->gone(h->hcd)) {
+            at = &h->next;
+            continue;
+        }
+        char row[8];
+        usr::pci_format_bdf(row, h->pci - 1u);
+        usr::KlogLine(g_ring).s("usb controller removed at ").s(row);
+        *at = h->next;
+        for (uint32_t p = 0; p < h->hcd->num_ports; ++p) {
+            if (Device* d = child(h, nullptr, static_cast<uint8_t>(p))) remove(d);
+        }
+        h->hcd->stop(h->hcd);
+        (void)usr::pci_unbind(g_ring, row);
+        usr::destroy(h);
+    }
+    const int32_t result = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapPciUsbScan, 120));
+    if (result > 0) {
+        add_host(static_cast<uint32_t>(result - 1), pid, true);
+        usb_sleep_ms(g_ring, 100u); // same power-good delay as at boot
+    }
+    return result >= 0;
 }
 
 // Whether a hub or a root port has something to report

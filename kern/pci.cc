@@ -110,6 +110,65 @@ Range bridge_mem_window(const hal::HalOps& hal, Bdf f) {
     return Range{static_cast<uint64_t>(v & 0xFFF0u) << 16, (static_cast<uint64_t>(v & 0xFFF00000u)) | 0xFFFFFu};
 }
 
+// An Alpine Ridge switch can first become visible when a USB-C device is
+// inserted. Only follow its internal xHCI branch, never external PCIe tunnels.
+// Use firmware's reservation. Do not renumber configured bridges.
+bool usb_route(const hal::HalOps& hal, Bdf root, UsbRoute& path) {
+    const uint32_t buses = rd(hal, root, abi::kPciRegBridgeBus);
+    uint8_t bus = static_cast<uint8_t>(buses >> 8);
+    uint8_t last = static_cast<uint8_t>(buses >> 16);
+    Range mem = bridge_mem_window(hal, root);
+    if (!bus || bus > last || !mem.base || mem.base > mem.limit) return false;
+    path = {};
+    constexpr uint32_t kAlpineBridge = 0x15d38086u;
+    constexpr uint32_t kAlpineUsb = 0x15d48086u;
+    Bdf f{bus, 0, 0};
+    const uint32_t id = rd(hal, f, 0);
+    if (!id || id == 0xffffffffu) return false;
+    if (id == kAlpineBridge) {
+        for (unsigned level = 0; level < 2; ++level) {
+            if (rd(hal, f, 0) != kAlpineBridge || (rd(hal, f, abi::kPciRegClassRev) >> 16) != 0x0604u) return false;
+            uint32_t v = rd(hal, f, abi::kPciRegBridgeBus);
+            if (!(v & 0xffff00u)) {
+                if (rd(hal, f, abi::kPciRegCommand) & abi::kPciCmdMemSpace) return false;
+                if (bus >= last || (!level && bus + 2u > last)) return false;
+                // With a blank switch, the first two buses and first MiB
+                // suffice. Refuse to overlap a sibling already set up by firmware.
+                if (level) {
+                    for (uint8_t slot = 0; slot < 32; ++slot) {
+                        Bdf other{bus, slot, 0};
+                        if (slot == f.slot || rd(hal, other, 0) == 0xffffffffu) continue;
+                        if (rd(hal, other, abi::kPciRegBridgeBus) & 0xffff00u) return false;
+                    }
+                }
+                const uint32_t end = level ? bus + 1u : last;
+                v = (v & 0xff000000u) | (end << 16) | ((bus + 1u) << 8) | bus;
+                const uint32_t base = static_cast<uint32_t>(mem.base);
+                const uint32_t limit = level ? base : static_cast<uint32_t>(mem.limit);
+                wr(hal, f, abi::kPciRegBridgeMem, (limit & 0xfff00000u) | (base >> 16));
+                wr(hal, f, abi::kPciRegBridgeBus, v);
+                if (rd(hal, f, abi::kPciRegBridgeBus) != v) return false;
+            }
+            const uint8_t sec = static_cast<uint8_t>(v >> 8), sub = static_cast<uint8_t>(v >> 16);
+            const Range window = bridge_mem_window(hal, f);
+            if (sec <= bus || sub < sec || sub > last || window.base < mem.base ||
+                window.limit > mem.limit || window.base > window.limit) return false;
+            path.bridges[level] = f;
+            bus = sec;
+            last = sub;
+            mem = window;
+            f = Bdf{bus, static_cast<uint8_t>(level ? 0 : 2), 0};
+        }
+        if (rd(hal, f, 0) != kAlpineUsb) return false;
+        path.switched = true;
+    }
+    if ((rd(hal, f, abi::kPciRegClassRev) >> 8) != 0x0c0330u ||
+        (rd(hal, f, abi::kPciRegHeaderType) & 0x007f0000u)) return false;
+    path.controller = f;
+    path.mem = mem;
+    return true;
+}
+
 Range bridge_pref_window(const hal::HalOps& hal, Bdf f) {
     const uint32_t v = rd(hal, f, abi::kPciRegBridgePref);
     Range r{static_cast<uint64_t>(v & 0xFFF0u) << 16, (static_cast<uint64_t>(v & 0xFFF00000u)) | 0xFFFFFu};

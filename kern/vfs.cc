@@ -2062,6 +2062,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
                 if (is_unbind) {
                     pci_stop_dma(d);
+                    if (d.owner_pid == t->pid && (d.usb_hotplug || (d.vendor == 0x8086 && d.device == 0x15d4)))
+                        pci_release_usb_msi(d, *t);
                     d.driver[0] = '\0';
                     d.owner_pid = d.dma_pid = 0;
                     return static_cast<int32_t>(n);

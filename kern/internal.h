@@ -342,6 +342,7 @@ struct PciDevice {
     uint8_t  msi_cap;
     uint8_t  msix_cap;
     uint8_t  msi_enabled;
+    bool     usb_hotplug; // configure interrupts after restoring the controller BAR
     bool     intx_status; // PCI 2.3: tells whether it interrupts and can be told not to
     uint8_t  hdr_type;
     uint8_t  pcie_cap;
@@ -1065,8 +1066,8 @@ bool alloc_msi(hal::MsiRoute* out);
 void msi_set_masked(IrqLine& line, bool masked);
 void msi_record(const PciDevice& d, uint32_t irq, MsiMask kind, uint16_t reg, volatile uint32_t* msix_ctrl);
 bool pci_configure_msi(PciDevice& d);
+void pci_release_usb_msi(PciDevice& d, Task& owner);
 void pci_assign_unset_bar0(PciDevice& d);
-void enumerate_pci_bus_num(uint8_t bus, int32_t parent);
 bool pci_range_busy(void* ctx, uint32_t bar, uint64_t base, uint64_t size);
 void fmt_size(kern::String& out, uint64_t bytes);
 void pci_log_links();
@@ -1087,6 +1088,7 @@ void pci_assign_bars();
 void pci_log_host();
 void pci_log_devices();
 void enumerate_pci_bus();
+int32_t pci_scan_usb();
 void enumerate_device_tree();
 uint32_t cap_mint_obj(uint32_t issuer_pid, uint64_t tag, uint32_t rights);
 void cap_retain(uint32_t cap_id);

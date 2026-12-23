@@ -55,6 +55,13 @@ const char* link_speed_name(uint8_t code);
 Range bridge_mem_window(const hal::HalOps& hal, Bdf f);
 Range bridge_pref_window(const hal::HalOps& hal, Bdf f);
 
+struct UsbRoute {
+    Bdf bridges[2], controller;
+    bool switched;
+    Range mem;
+};
+bool usb_route(const hal::HalOps& hal, Bdf root, UsbRoute& path);
+
 // True if [base, base + size) collides with anything other than BAR `bar` of the device being resized.
 using BusyFn = bool (*)(void* ctx, uint32_t bar, uint64_t base, uint64_t size);
 

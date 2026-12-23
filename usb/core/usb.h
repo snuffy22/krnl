@@ -226,6 +226,9 @@ struct UsbHcd {
     void    (*pipe_close)(UsbHcd* hcd, UsbPipe* p) = nullptr; // afterwards the controller leaves its memory alone
     bool    (*pipe_wait)(UsbHcd* hcd, UsbPipe* p, uint32_t ms) = nullptr; // optional: see usb_pipe_wait()
 
+    bool    (*gone)(UsbHcd* hcd) = nullptr; // PCI function no longer responds
+    // Read-only xHCI diagnostic snapshot, without acknowledging change bits.
+    uint32_t (*port_sc)(UsbHcd* hcd, uint8_t port, uint8_t* major) = nullptr;
     // Device attached to the root port, before any reset.
     bool    (*port_connected)(UsbHcd* hcd, uint8_t port) = nullptr;
     // Connection change since the last call

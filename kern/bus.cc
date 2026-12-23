@@ -58,6 +58,10 @@ bool pci_configure_msi(PciDevice& d) {
         const uint32_t mc = g_hal->pci_read32(d.bus, d.slot, d.func, d.msi_cap) >> 16;
         const bool is64 = (mc & (1u << 7)) != 0u;
         if (!alloc_msi(&route)) return false;
+        if (d.usb_hotplug && !g_irq_lines.reserve(route.irq + 1u)) {
+            g_hal->msi_free(route.irq);
+            return false;
+        }
         if (!is64 && (route.addr >> 32) != 0) {
             g_hal->msi_free(route.irq);
             return false;
@@ -104,9 +108,13 @@ bool pci_configure_msi(PciDevice& d) {
         const uint32_t toff = tbl & ~0x7u;
         const uint64_t bar_pa = (bir < abi::kPciNumBars && (d.bars[bir].flags & abi::kPciBarIo) == 0u)
                               ? d.bars[bir].addr : 0ULL;
-        auto* ent = bar_pa != 0 ? static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + bar_pa + toff, 16)) : nullptr;
+        auto* ent = bar_pa != 0 && static_cast<uint64_t>(toff) + 16u <= d.bars[bir].size ? static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + bar_pa + toff, 16)) : nullptr;
         if (ent) {
             if (!alloc_msi(&route)) return false;
+            if (d.usb_hotplug && !g_irq_lines.reserve(route.irq + 1u)) {
+                g_hal->msi_free(route.irq);
+                return false;
+            }
             const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
             const uint32_t new_cmd = (cmd & 0xFFFFu) | abi::kPciCmdMemSpace | (1u << 10);
             g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, new_cmd);
@@ -127,6 +135,33 @@ bool pci_configure_msi(PciDevice& d) {
     return false;
 }
 
+// usb-srv survives unplug. Retire its exclusive claim and any deferred
+// unmask before returning the vector. Never touch a vanished MSI-X table.
+void pci_release_usb_msi(PciDevice& d, Task& owner) {
+    if (!d.msi_enabled || !g_hal->msi_free || d.irq >= g_irq_lines.size()) return;
+    IrqLine& line = g_irq_lines[d.irq];
+    if (!line.msi || line.claims.size() > 1 || (!line.claims.empty() && line.claims[0].slot != owner.slot)) return;
+    if (pci_responds(d)) {
+        const uint16_t reg = line.msi == kMsiX ? d.msix_cap : d.msi_cap;
+        const uint32_t bit = line.msi == kMsiX ? (1u << 31) : (1u << 16);
+        const uint32_t v = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
+        g_hal->pci_write32(d.bus, d.slot, d.func, reg, v & ~bit);
+    }
+    for (size_t i = 0; i < owner.irqs.size(); ++i) {
+        if (owner.irqs[i] == d.irq) { owner.irqs.erase(i); break; }
+    }
+    if (line.held) {
+        for (size_t i = 0; i < g_held_irqs.size(); ++i) {
+            if (g_held_irqs[i] == d.irq) { g_held_irqs.erase(i); break; }
+        }
+    }
+    line.claims.release();
+    line = IrqLine{};
+    g_hal->msi_free(d.irq);
+    d.irq = 0;
+    d.msi_enabled = 0;
+}
+
 void pci_assign_unset_bar0(PciDevice& d) {
     kern::pci::Bar& b = d.bars[0];
     if ((b.flags & abi::kPciBarIo) != 0u || b.addr != 0 || b.size == 0 || b.size > 0x01000000u || !g_hal->pci_write32) return;
@@ -141,16 +176,17 @@ void pci_assign_unset_bar0(PciDevice& d) {
     b.addr = assigned;
 }
 
-void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
+void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const kern::pci::Bar* hot_bars = nullptr) {
     if (!g_hal || !g_hal->pci_read32) return;
     for (uint8_t slot = 0; slot < 32; ++slot) {
+        if (only >= 0 && slot != only) continue;
         if (g_hal->pci_addr_valid && !g_hal->pci_addr_valid(bus, slot)) continue;
         const uint32_t id0 = g_hal->pci_read32(bus, slot, 0, abi::kPciRegVendorId);
         const uint16_t v0 = static_cast<uint16_t>(id0 & 0xFFFFu);
         if (v0 == 0xFFFFu || v0 == 0x0000u) continue;
         const uint8_t hdr0 = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, 0, abi::kPciRegHeaderType) >> 16) & 0xFFu);
         const uint8_t max_func = ((hdr0 & 0x80u) != 0) ? 8u : 1u;
-        for (uint8_t func = 0; func < max_func; ++func) {
+        for (uint8_t func = 0; func < (only >= 0 ? 1u : max_func); ++func) {
             const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(bus, slot, func, abi::kPciRegVendorId);
             const uint16_t vend = static_cast<uint16_t>(id & 0xFFFFu);
             if (vend == 0xFFFFu || vend == 0x0000u) continue;
@@ -195,9 +231,13 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
             d.rev           = static_cast<uint8_t>(cls_reg & 0xFFu);
             d.caps_ptr      = caps_ptr;
             d.hdr_type      = hdr_type;
-            kern::pci::probe_bars(*g_hal, kern::pci::Bdf{bus, slot, func}, hdr_type, d.bars);
-            hal::PciHostWindow hw{};
-            if (!g_hal->pci_host_window || !g_hal->pci_host_window(0, &hw)) pci_assign_unset_bar0(d);
+            if (only < 0) {
+                kern::pci::probe_bars(*g_hal, kern::pci::Bdf{bus, slot, func}, hdr_type, d.bars);
+                hal::PciHostWindow hw{};
+                if (!g_hal->pci_host_window || !g_hal->pci_host_window(0, &hw)) pci_assign_unset_bar0(d);
+            } else if (hot_bars) {
+                for (size_t n = 0; n < abi::kPciNumBars; ++n) d.bars[n] = hot_bars[n];
+            }
             d.owner_pid     = 0;
             d.dma_pid       = 0;
             d.dma_keep      = 0;
@@ -242,14 +282,15 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
                     cp = next;
                 }
             }
-            (void)pci_configure_msi(d);
+            if (only >= 0) d.irq = 0; // Wait for D0 and BAR restoration at mapping time.
+            else (void)pci_configure_msi(d);
 
             if (d.pcie_cap != 0) {
                 d.rebar_cap = kern::pci::find_ext_cap(*g_hal, kern::pci::Bdf{bus, slot, func}, abi::kPciExtCapIdRebar);
             }
 
             // Recurse into PCI-to-PCI / PCIe Root Port bridges (Header Type 1, class 06:04).
-            if (hdr_type == 1 && d.cls == 0x06u && d.sub == 0x04u) {
+            if (only < 0 && hdr_type == 1 && d.cls == 0x06u && d.sub == 0x04u) {
                 const uint8_t sec_bus = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, func, abi::kPciRegBridgeBus) >> 8) & 0xFFu);
                 if (sec_bus > bus) {
                     enumerate_pci_bus_num(sec_bus, self);
@@ -523,6 +564,84 @@ void pci_log_devices() {
         out += "\n";
         kwrite_buf(out.data(), out.size());
     }
+}
+
+static int32_t pci_index(kern::pci::Bdf f) {
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        const PciDevice& d = g_pci_devs[i];
+        if (d.bus == f.bus && d.slot == f.slot && d.func == f.func) return static_cast<int32_t>(i);
+    }
+    return -1;
+}
+
+// Called under the kernel lock. Append only, keeping existing device indices,
+// IRQs, mappings and parent chains intact. Never probe BARs on owned devices.
+int32_t pci_scan_usb() {
+    if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
+    bool watch = false;
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        const PciDevice& root = g_pci_devs[i];
+        if (root.bus || root.hdr_type != 1 || !root.pcie_cap || root.cls != 6 || root.sub != 4) continue;
+        const kern::pci::Bdf port{0, root.slot, root.func};
+        const uint32_t cap = g_hal->pci_read32(0, root.slot, root.func, root.pcie_cap);
+        if (((cap >> 20) & 15u) != 4u) continue;
+        // Some firmware hides the hotplug capability on the internal Thunderbolt port.
+        const bool alpine = root.vendor == 0x8086 && root.device == 0x9d10;
+        if (!alpine && (!(cap & (1u << 24)) ||
+            !(g_hal->pci_read32(0, root.slot, root.func, root.pcie_cap + 0x14u) & (1u << 6)))) continue;
+        watch = true;
+        kern::pci::UsbRoute path{};
+        if (!kern::pci::usb_route(*g_hal, port, path)) continue;
+        const auto f = path.controller;
+        const int32_t known = pci_index(f);
+        const uint32_t id = g_hal->pci_read32(f.bus, 0, 0, 0);
+        if (!(id & 0xffffu) || (id & 0xffffu) == 0xffffu) continue;
+        if (known >= 0) {
+            const PciDevice& d = g_pci_devs[known];
+            const uint32_t addr = g_hal->pci_read32(f.bus, 0, 0, abi::kPciRegBar0) & ~15u;
+            if ((addr && addr != d.bars[0].addr) || d.owner_pid || d.dma_pid || d.dma_keep || d.vendor != (id & 0xffffu) || d.device != id >> 16 ||
+                !path.mem.contains(d.bars[0].addr, d.bars[0].size)) continue;
+        } else {
+            if (!g_pci_devs.reserve(g_pci_devs.size() + 3u)) return abi::kErrNoMem;
+            int32_t parent = static_cast<int32_t>(i);
+            if (path.switched) {
+                for (auto bridge : path.bridges) {
+                    if (pci_index(bridge) < 0) enumerate_pci_bus_num(bridge.bus, parent, bridge.slot);
+                    const int32_t index = pci_index(bridge);
+                    if (index < 0 || g_pci_devs[index].parent != parent) return 0;
+                    parent = index;
+                }
+            }
+            kern::pci::Bar bars[abi::kPciNumBars]{};
+            kern::pci::probe_bars(*g_hal, f, 0, bars);
+            auto& bar = bars[0];
+            if (!bar.size || (bar.flags & abi::kPciBarIo)) continue;
+            // The hotplug path supports single-aperture controllers only.
+            bool extra = false;
+            for (size_t n = 1; n < abi::kPciNumBars; ++n) extra |= bars[n].size != 0;
+            if (extra) continue;
+            const uint64_t addr = bar.addr ? bar.addr : path.mem.base;
+            if ((addr & (bar.size - 1u)) || !path.mem.contains(addr, bar.size)) continue;
+            bool busy = false;
+            for (const auto& d : g_pci_devs) {
+                for (const auto& b : d.bars) {
+                    if (b.addr && b.size && !(b.flags & abi::kPciBarIo) && b.addr < addr + bar.size && addr < b.addr + b.size) busy = true;
+                }
+            }
+            if (busy || g_hal->pci_read32(f.bus, 0, 0, 0) != id) continue;
+            if (!bar.addr) {
+                g_hal->pci_write32(f.bus, 0, 0, abi::kPciRegBar0, static_cast<uint32_t>(addr));
+                if ((g_hal->pci_read32(f.bus, 0, 0, abi::kPciRegBar0) & ~15u) != addr) continue;
+                bar.addr = addr;
+            }
+            enumerate_pci_bus_num(f.bus, parent, 0, bars);
+            if (pci_index(f) < 0) continue;
+            kwrite("[kern] pci hotplug: xHCI %02x:00.0 via 00:%02x.%u\n", f.bus, port.slot, port.func);
+        }
+        g_pci_devs[pci_index(f)].usb_hotplug = true;
+        return static_cast<int32_t>(abi::pci_encode_bdf(f.bus, 0, 0) + 1u);
+    }
+    return watch ? 0 : abi::kErrNoEnt;
 }
 
 void enumerate_pci_bus() {

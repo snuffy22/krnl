@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/usb.h"
+#include "common/klog.h"
 #include "abi/endian.h"
 #include "abi/pci.h"
 
@@ -181,6 +182,14 @@ struct XhciHcd {
         }
     }
 
+    // A vanished PCI function can read as all ones or all zeroes. A
+    // working HCSPARAMS1 always advertises at least one slot and port.
+    uintptr_t params = 0;
+    bool gone() const {
+        const uint32_t v = mm32(params);
+        return !v || v == 0xffffffffu;
+    }
+
     void poll() {
         auto* ev = reinterpret_cast<volatile XhciTrb*>(va + kEvt);
         bool any = false;
@@ -215,12 +224,14 @@ struct XhciHcd {
         for (uint32_t t = 0; t < 4096u + 500u; ++t) {
             poll();
             if (flag) return true;
+            if (!(t & 255u) && gone()) return false;
             if (t < 4096u) usb_delay(*base.ring, 1u); else usb_sleep_ms(*base.ring, 10u);
         }
         return false;
     }
 
     bool command(uint64_t param, uint32_t type, uint32_t extra = 0) {
+        if (gone()) return false;
         cmd_done = false;
         push(va + kCmd, pa + kCmd, &cmd_enq, &cmd_cycle, param, 0u, (type << 10) | extra);
         doorbell(0, 0);
@@ -276,7 +287,16 @@ struct XhciHcd {
 
     // Enables a device slot for `tmpl` and addresses the device.
     bool attach(const XhciSlot& tmpl) {
-        if (!command(0, kTrbEnableSlot) || cmd_slot == 0u || cmd_slot > max_slots) return false;
+        auto failed = [&](const char* stage) {
+            usr::KlogLine log(*base.ring);
+            log.s("usb xhci port ").u(tmpl.port).s(" route ").x(tmpl.route, 5).s(" ").s(stage).s(" failed");
+            if (cmd_done) log.s(" cc=").u(cmd_cc);
+            else log.s(" timeout");
+        };
+        if (!command(0, kTrbEnableSlot) || cmd_slot == 0u || cmd_slot > max_slots) {
+            failed("enable slot");
+            return false;
+        }
         auto* s = static_cast<XhciSlot*>(usr::malloc(sizeof(XhciSlot)));
         uint64_t spa = 0;
         const uintptr_t sva = s ? usb_dma_alloc(*base.ring, 2u * kPage, &spa, base.dma_limit) : 0;
@@ -297,6 +317,7 @@ struct XhciHcd {
         begin_ctx(*s, 1u << 1, 0u);
         ep_ctx(1u, 4u, s->ep0_mps, 0u, 0u, spa + kPage, 8u, 0u);
         if (command(pa + kInCtx, kTrbAddrDev, id)) return true;
+        failed("address device");
         drop_slot(s);
         return false;
     }
@@ -349,12 +370,15 @@ inline XhciHcd* self(UsbHcd* h) { return reinterpret_cast<XhciHcd*>(h); }
 inline uintptr_t port_reg(XhciHcd* x, uint8_t port) { return x->op + 0x400u + port * 0x10u; }
 
 bool xhci_port_connected(UsbHcd* hcd, uint8_t port) {
-    return port < hcd->num_ports && (mm32(port_reg(self(hcd), port)) & kPortCcs) != 0u;
+    if (port >= hcd->num_ports) return false;
+    const uint32_t st = mm32(port_reg(self(hcd), port));
+    return st != 0xffffffffu && (st & kPortCcs);
 }
 
 bool xhci_port_changed(UsbHcd* hcd, uint8_t port) {
     const uintptr_t reg = port_reg(self(hcd), port);
     const uint32_t st = mm32(reg);
+    if (st == 0xffffffffu) return false;
     // The next event comes only after all changes have been acknowledged.
     if (st & kPortChanges) w32(reg, (st & kPortKeep) | (st & kPortChanges));
     return (st & kPortCsc) != 0u;
@@ -402,7 +426,11 @@ bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
     }
     w32(reg, (st & kPortKeep) | kPortChanges);
     st = mm32(reg);
-    if ((st & (kPortPed | kPortCcs)) != (kPortPed | kPortCcs)) return false;
+    if (st == 0xffffffffu) return false;
+    if ((st & (kPortPed | kPortCcs)) != (kPortPed | kPortCcs)) {
+        usr::KlogLine(*hcd->ring).s("usb xhci port ").u(port + 1u).s(" reset failed portsc=").x(st, 8);
+        return false;
+    }
 
     XhciSlot s{};
     s.port = static_cast<uint8_t>(port + 1u);
@@ -588,7 +616,7 @@ void release(XhciHcd* x) {
 }
 
 void xhci_stop(UsbHcd* hcd) {
-    halt(self(hcd));
+    if (!self(hcd)->gone()) halt(self(hcd));
     release(self(hcd));
 }
 
@@ -666,6 +694,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t psa = (hccparams1 >> 12) & 0xFu; // MaxPSASize: up to 2^(psa + 1) contexts, stream 0 is reserved
     b.max_streams = psa ? (2u << psa) - 1u : 0u;
     if (b.max_streams > 0xFFFDu) b.max_streams = 0xFFFDu; // the IDs above have a meaning of their own
+    x->params = mmio + 4u;
     x->op = mmio + caplen;
     x->db = mmio + dboff;
     x->rt = mmio + rtsoff;
@@ -709,6 +738,11 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     b.name = "xhci-usb";
+    b.gone = [](UsbHcd* hcd) { return self(hcd)->gone(); };
+    b.port_sc = [](UsbHcd* hcd, uint8_t port, uint8_t* major) {
+        *major = self(hcd)->port_major[port];
+        return mm32(port_reg(self(hcd), port));
+    };
     b.port_connected = xhci_port_connected;
     b.port_changed = xhci_port_changed;
     b.ports_event = xhci_ports_event;

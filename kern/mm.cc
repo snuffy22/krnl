@@ -221,6 +221,11 @@ int32_t scanout_frame(Task* t, const abi::Sqe& sqe) {
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == abi::kDevMapPciUsbScan) {
+        constexpr uint32_t required = abi::kCapServer | abi::kCapConsole;
+        if ((t->caps & required) != required) return abi::kErrPerm;
+        return pci_scan_usb();
+    }
     if (sqe.op_flags == abi::kDevMapScanout) return scanout_frame(t, sqe);
     if (sqe.op_flags == abi::kDevMapPlatform || sqe.op_flags == abi::kDevMapMediaPresent) {
         const uint64_t index = sqe.aux[0];
@@ -466,6 +471,12 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         const uint32_t leg = g_hal->pci_read32(d.bus, d.slot, d.func, 0xC0u);
                         g_hal->pci_write32(d.bus, d.slot, d.func, 0xC0u, (leg & 0xFFFF0000u) | (leg & 0x8F00u) | 0x2000u);
                     }
+                }
+                // MSI-X tables live in the BAR. The bridge path must forward
+                // memory and the function must be awake before we program it.
+                if (d.usb_hotplug && !d.msi_enabled && !d.owner_pid && d.dma_pid == t->pid) {
+                    pci_enable_bridges(d);
+                    info.irq = g_hal->msi_free && pci_configure_msi(g_pci_devs[i]) ? d.irq : 0;
                 }
                 // SMBus hosts (PIIX4 PM function, AMD FCH) and CardBus bridges decode I/O ports outside standard BARs.
                 const bool owned_smbus = d.owner_pid != 0 && d.owner_pid == t->pid &&

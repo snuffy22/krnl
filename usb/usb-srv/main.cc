@@ -31,7 +31,7 @@ constexpr uint32_t kPollMs = 10;    // controllers without a working interrupt
 constexpr uint32_t kHotMs = 3;      // after a completion on such a controller the next one is waited for actively
 constexpr uint32_t kPage = 4096;
 
-enum class File : uint32_t { kDir, kList, kCtl, kBusDir, kBusDevDir, kBusAttr };
+enum class File : uint32_t { kDir, kList, kPorts, kCtl, kBusDir, kBusDevDir, kBusAttr };
 
 struct Session {
     Session* next = nullptr;
@@ -361,6 +361,32 @@ void add_path(usr::Vec<char>& out, const Device* d) {
     add_num(out, d->port + 1u);
 }
 
+void list_ports(usr::Vec<char>& out) {
+    static constexpr const char* states[] = {
+        "U0", "U1", "U2", "U3", "Disabled", "RxDetect", "Inactive", "Polling",
+        "Recovery", "HotReset", "Compliance", "Test", "12", "13", "14", "Resume"
+    };
+    for (Host* h = g_hosts; h; h = h->next) {
+        UsbHcd* hc = h->hcd;
+        if (!hc->port_sc) continue;
+        for (uint32_t p = 0; p < hc->num_ports; ++p) {
+            uint8_t major = 0;
+            const uint32_t st = hc->port_sc(hc, static_cast<uint8_t>(p), &major);
+            add_num(out, h->number);
+            add(out, "-");
+            add_num(out, p + 1u);
+            add(out, " usb");
+            add_num(out, major);
+            add(out, (st & 1u) ? " connected " : " disconnected ");
+            add(out, states[(st >> 5) & 15u]);
+            add(out, " portsc=");
+            add_hex(out, st >> 16);
+            add_hex(out, st);
+            (void)out.push('\n');
+        }
+    }
+}
+
 // "<controller>-<port>[.<port>...] id=<id> <vendor>:<product> <speed> cfg=<n>/<count> if=<interface>:<driver>,..."
 void list_devices(usr::Vec<char>& out) {
     for (const Device* d = g_devices; d; d = d->next) {
@@ -442,6 +468,7 @@ bool lookup(const abi::IpcMsg& m, File* file, uint32_t* dev_id = nullptr, uint8_
     }
     if (!n || is(".")) *file = File::kDir;
     else if (is("devices")) *file = File::kList;
+    else if (is("ports")) *file = File::kPorts;
     else if (is("ctl")) *file = File::kCtl;
     else return false;
     return true;
@@ -522,6 +549,10 @@ int32_t handle(const abi::IpcMsg& m) {
             add(text, "ctl");
             (void)text.push('\0');
             add(text, "devices");
+            (void)text.push('\0');
+            add(text, "ports");
+        } else if (s->file == File::kPorts) {
+            list_ports(text);
         } else if (s->file == File::kList) {
             list_devices(text);
         } else if (s->file == File::kBusDir) {
@@ -606,10 +637,13 @@ int32_t receive(const abi::Sqe& recv) {
     return r;
 }
 
-[[noreturn]] void serve() {
+[[noreturn]] void serve(uint32_t pid) {
     (void)usr::take_stop_requests(g_ring);
     uint32_t checked = now_ms();
     bool look = true;
+    bool watch_pci = true;
+    uint32_t scanned = checked;
+    constexpr uint32_t kScanMs = 1000;
     abi::IpcMsg msg;
     bool has_reply = false;
     uint32_t reply_id = 0;
@@ -622,6 +656,11 @@ int32_t receive(const abi::Sqe& recv) {
         g_progress = false;
         (void)service_all();
         uint32_t now = now_ms();
+        if (watch_pci && now - scanned >= kScanMs) {
+            watch_pci = hosts_rescan(pid);
+            scanned = now = now_ms();
+            look = true;
+        }
         bool polled = false, unsure = false, announced = true;
         for (const Host* h = g_hosts; h; h = h->next) {
             const bool active = pending(h);
@@ -629,7 +668,7 @@ int32_t receive(const abi::Sqe& recv) {
             unsure |= active && !h->irq_seen;
             announced &= h->irq_seen && h->hcd->announces;
         }
-        const uint32_t every = announced ? kCheckAnnouncedMs : kCheckMs;
+        const uint32_t every = announced ? (watch_pci ? kScanMs : kCheckAnnouncedMs) : kCheckMs;
         look |= hosts_changed();
         if (look || now - checked >= every) {
             look = false;
@@ -734,7 +773,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                                  abi::kServePrefix, 0)) >= 0) {
             g_bus_ep = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kBusPath),
                                                             sizeof(kBusPath) - 1, abi::kServePrefix, 0));
-            serve();
+            serve(static_cast<uint32_t>(task_id));
         }
     }
     usr::exit(g_ring, 1);

@@ -41,7 +41,12 @@ Run `bash scripts/test.sh --intel-pci` from the repository root to exercise e100
 | File | Use |
 |------|-----|
 | `/dev/usb/devices` | one line per device: `<controller>-<port>[.<port>...] id= <vendor>:<product> <speed> cfg=<selected>/<number> if=<interface>:<service>,...` |
+| `/dev/usb/ports` | live xHCI root port connection, link state and PORTSC register, including empty ports |
 | `/dev/usb/ctl` | protocol of the class drivers (`include/abi/usb.h`), uid 0 only; every open file is a client |
+
+On systems with an eligible PCIe root port, the running USB service checks for newly visible xHCI controllers once a second with `kDevMapPciUsbScan`. It supports a controller directly under a hotplug port and the internal USB branch of the Intel 15d3 Thunderbolt switch (15d4 xHCI). It uses the bus range and memory window reserved by firmware. The firmware must power the switch and bring up the PCIe link. External PCIe tunnels are outside the scope of the scan.
+
+A newly detected controller requests one MSI or MSI-X vector after the kernel restores its BAR. The USB service falls back to polling if allocation or interrupt setup fails. Unbinding releases the vector for reuse. When it disappears, the server disconnects its devices and signals the clients with open pipes. PCI table entries keep their indices for reattachment. The kernel log records controller addition and removal. To check a USB-C Ethernet adapter, boot without it, connect it, and look for the new controller with `cat /dev/klog | grep hotplug`, then check `lsusb` and `ifconfig`.
 
 A client claims the interfaces it uses. Pipes, class requests and requests that change a device need a claim, reading descriptors does not, and only the service selects addresses and configurations. Interfaces and pipes are given back when the file is closed, also by the end of the process.
 
