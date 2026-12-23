@@ -148,6 +148,7 @@ struct Device : FbDev, intel::Io {
     Render* r3d = nullptr;          // 3D pipeline state (pipe hooks)
     bool blt_tiled = false;         // copies from and to Y tiles passed their self-test
     Display disp;
+    uint64_t queued = ~0ull;        // pool offset armed for a buffered flip
     uint64_t shown = 0;             // pool offset on the screen
     uint32_t fw_req = 0, fw_ack = 0, fw2_req = 0, fw2_ack = 0; // forcewake: GT (BDW, SKL+ GTI), render or CHV media
     mutable bool awake = false;

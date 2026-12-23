@@ -290,6 +290,23 @@ void test_modes(Gpu& g) {
             CHECK(Model::at(reg::kPlaneSurfLive) == ((d.pool + off) | g.model.live_flags));
             CHECK(g_card.now - start < 2 * Model::kFrameUs);
         }
+        if (d.verx10() == 90) {
+            const uint32_t off = d.scanout_align;
+            CHECK(d.hw_queue_scanout && d.hw_scanout_pending);
+            CHECK(!d.hw_scanout_pending(&d) && !d.hw_queue_scanout(&d, 1));
+            CHECK(d.hw_queue_scanout(&d, off));
+            CHECK(!d.shown && d.hw_scanout_pending(&d));
+            CHECK(!d.hw_queue_scanout(&d, 0) && Model::at(reg::kPlaneSurf) == d.pool + off);
+            g_card.now += Model::kFrameUs;
+            g.model.frame();
+            CHECK(!d.hw_scanout_pending(&d));
+            reject_read = true; // retiring the queued flip must not resolve the image again
+            CHECK(d.hw_set_scanout(&d, off, false) && d.shown == off);
+            reject_read = false;
+            CHECK(d.hw_queue_scanout(&d, 0) && d.hw_scanout_pending(&d));
+            CHECK(d.hw_set_scanout(&d, 0, false) && !d.shown);
+            CHECK(Model::at(reg::kPlaneSurfLive) == (d.pool | g.model.live_flags));
+        }
         d.r3d = nullptr;
         g.model.live_flags = 0;
     }

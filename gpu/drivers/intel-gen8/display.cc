@@ -196,15 +196,36 @@ void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
     }
 }
 
-bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
-    Device& d = dev(self);
+bool arm_surface(Device& d, uint32_t vram_off) {
     if (vram_off % d.scanout_align || vram_off > d.vram_bytes || d.fb_bytes > d.vram_bytes - vram_off) return false;
     // The plane reads linear rows. Resolve just this buffer's tiled colour
     // shadow and finish the copy before arming the flip, as on Gen6.
     if (d.r3d && !before_gpu_read(d, {vram_off, d.fb_bytes})) return false;
-    (void)gpu_idle(d);
+    if (!gpu_idle(d)) return false;
+    wr(d, reg::kPlaneSurf, d.pool + vram_off);
+    return true;
+}
+
+// gpu-srv protects both buffers until retirement. The client can draw
+// into a third buffer while the plane waits for the next vertical blank.
+bool queue_scanout(FbDev* self, uint32_t off) {
+    Device& d = dev(self);
+    if (d.queued != ~0ull || !arm_surface(d, off)) return false;
+    d.queued = off;
+    return true;
+}
+
+bool scanout_pending(FbDev* self) {
+    Device& d = dev(self);
+    return d.queued != ~0ull && (rd(d, reg::kPlaneSurfLive) & ~(kPage - 1)) != d.pool + d.queued;
+}
+
+bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
+    Device& d = dev(self);
+    // Retirement must not drain unrelated draws from the following frame.
+    if (d.queued != vram_off && !arm_surface(d, vram_off)) return false;
     const uint32_t surf = d.pool + vram_off;
-    wr(d, reg::kPlaneSurf, surf);
+    d.queued = ~0ull;
     d.shown = vram_off;
     // Gen9 latches SURF at vblank even for interval zero. With only two
     // buffers the client can start drawing into the old front on return.
@@ -295,6 +316,10 @@ void display_hooks(Device& d) {
     if (!d.disp.edid.empty() && !modes::edid_parse(d.disp.edid.data(), d.disp.edid.size(), d.disp.info)) d.disp.info.valid = false;
     d.scanout_align = d.gen9() ? kSurfAlignGen9 : kPage;
     d.hw_set_scanout = set_scanout_hook;
+    if (d.verx10() == 90) {
+        d.hw_queue_scanout = queue_scanout;
+        d.hw_scanout_pending = scanout_pending;
+    }
     const Display& s = d.disp;
     if (s.active_w < s.width || s.active_h < s.height) return d.log("display: no scaling, active size ", uint64_t{s.active_w} << 16 | s.active_h);
     d.hw_set_mode = set_mode_hook;
