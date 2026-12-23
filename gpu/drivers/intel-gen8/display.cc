@@ -4,6 +4,7 @@
 
 #include "gen8.h"
 #include "regs.h"
+#include "drivers/intel-common/render.h"
 #include "drivers/intel-common/ddi.h"
 #include "drivers/intel-common/gmbus.h"
 
@@ -17,6 +18,11 @@ constexpr uint32_t kSurfAlignGen9 = 256 * 1024; // SKL, ICL PLANE_SURF: linear a
 
 uint32_t rd(const Device& d, uint32_t r) { return d.rd(r + d.disp.pipe); }
 void wr(const Device& d, uint32_t r, uint32_t v) { d.wr(r + d.disp.pipe, v); }
+
+void wait_surface(Device& d, uint32_t surf, uint32_t timeout_us) {
+    // PLANE_SURFLIVE can report low bits (0x20 on CFL) outside the page address.
+    (void)d.wait(reg::kPlaneSurfLive + d.disp.pipe, ~(kPage - 1), surf, timeout_us);
+}
 
 bool xrgb_linear(const Device& d, uint32_t ctl) {
     if (d.gen9()) return (ctl & (reg::kPlaneFormatGen9 | reg::kPlaneTilingGen9)) == reg::kFmtXrgb8888Gen9;
@@ -118,7 +124,7 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     program(d, w, h, pitch);
     d.width = w, d.height = h, d.pitch = pitch, d.fb_bytes = size_t{pitch} * h;
     s.width = w, s.height = h, s.stride = pitch, d.shown = 0;
-    (void)d.wait_for([&] { return rd(d, reg::kPlaneSurfLive) == d.pool; }, 2 * kFrameUs);
+    wait_surface(d, d.pool, 2 * kFrameUs);
     return true;
 }
 
@@ -193,10 +199,16 @@ void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
 bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
     Device& d = dev(self);
     if (vram_off % d.scanout_align || vram_off > d.vram_bytes || d.fb_bytes > d.vram_bytes - vram_off) return false;
+    // The plane reads linear rows. Resolve just this buffer's tiled colour
+    // shadow and finish the copy before arming the flip, as on Gen6.
+    if (d.r3d && !before_gpu_read(d, {vram_off, d.fb_bytes})) return false;
+    (void)gpu_idle(d);
     const uint32_t surf = d.pool + vram_off;
     wr(d, reg::kPlaneSurf, surf);
     d.shown = vram_off;
-    if (vsync) (void)d.wait_for([&] { return rd(d, reg::kPlaneSurfLive) == surf; }, kFrameUs);
+    // Gen9 latches SURF at vblank even for interval zero. With only two
+    // buffers the client can start drawing into the old front on return.
+    if (vsync || d.verx10() == 90) wait_surface(d, surf, kFrameUs);
     return true;
 }
 

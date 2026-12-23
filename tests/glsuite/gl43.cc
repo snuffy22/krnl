@@ -1878,7 +1878,8 @@ struct WideZs {
         glViewport(0, 0, nx, ny);
         for (int a = 0; a < 2; ++a) {
             if (!show[a]) continue;
-            glTexParameteri(target, GL_DEPTH_STENCIL_TEXTURE_MODE, a ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT), glUseProgram(show[a]);
+            if (show[1]) glTexParameteri(target, GL_DEPTH_STENCIL_TEXTURE_MODE, a ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT);
+            glUseProgram(show[a]);
             for (GLint e = 0; e < 3 && g_ok; ++e) {
                 const GLint x0 = (w - nx) * e / 2, y0 = (h - ny) * e / 2;
                 glUniform3i(glGetUniformLocation(show[a], "at"), x0, y0, k), clear(), draw(), read();

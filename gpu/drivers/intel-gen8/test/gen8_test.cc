@@ -22,7 +22,12 @@ bool engine_order(Device& d, Engine& next) {
     return !other || !other->ok || engine_idle(*other);
 }
 bool gpu_idle(Device& d) { return (!d.bcs || !d.bcs->ok || engine_idle(*d.bcs)) && (!d.rcs || !d.rcs->ok || engine_idle(*d.rcs)); }
-bool before_gpu_read(Device&, const gpu::pipe::Mem&) { return true; }
+static gpu::pipe::Mem read_range;
+static bool reject_read;
+bool before_gpu_read(Device&, const gpu::pipe::Mem& m) {
+    read_range = m;
+    return !reject_read;
+}
 bool before_gpu_write(Device&, const gpu::pipe::Mem&) { return true; }
 void shadows_gpu_wrote(Device&, const gpu::pipe::Mem&) {}
 } // namespace fb::gen8
@@ -157,6 +162,7 @@ struct Gpu {
     static inline Gpu* self = nullptr;
 
     Gpu(Platform p, uint16_t device) : model(platform_info(p).verx10 >= 110) {
+        model.gen9_wa = platform_info(p).verx10 == 90;
         self = this;
         g_card.regs.assign(g_card.regs.size(), 0);
         d.chip = {device, p, true, platform_info(p).name};
@@ -177,7 +183,7 @@ struct Gpu {
             for (uint64_t at = kFb; at < kFb + d.fb_bytes; at += kPage) {
                 const uint64_t fw = d.mmio.rd64(d.pte_base + at / kPage * 8);
                 CHECK(!(fw & kPteRw));
-                CHECK(d.ppgtt.lookup(at) == (fw | kPteRw));
+                CHECK(d.ppgtt.lookup(at) == pte(fw & kPteAddr, false));
             }
             CHECK(!(d.ppgtt.lookup(24u << 20) & kPteRw));
         }
@@ -267,6 +273,26 @@ void test_modes(Gpu& g) {
     CHECK(d.hw_set_mode(&d, 320, 200, 32));
     CHECK(d.width == 320 && d.height == 200 && d.pitch == 1280 && d.fb_bytes == 1280 * 200 && g.model.mixed == 0);
     CHECK(Model::at(reg::kPipeSrc) == (319u << 16 | 199) && Model::at(reg::kPlaneSurfLive) == d.pool);
+    if (gen9) {
+        // The CFL panel reports bit 5 set in PLANE_SURFLIVE on both buffers.
+        g.model.live_flags = 0x20;
+        static Render render{};
+        d.r3d = &render;
+        reject_read = true;
+        CHECK(!d.hw_set_scanout(&d, d.scanout_align, true));
+        CHECK(!d.shown && Model::at(reg::kPlaneSurf) == d.pool);
+        reject_read = false;
+        for (uint32_t off : {static_cast<uint32_t>(d.scanout_align), 0u}) {
+            const auto start = g_card.now;
+            const bool vsync = off != 0 || d.verx10() != 90;
+            CHECK(d.hw_set_scanout(&d, off, vsync));
+            CHECK(read_range.vram == off && read_range.size == d.fb_bytes);
+            CHECK(Model::at(reg::kPlaneSurfLive) == ((d.pool + off) | g.model.live_flags));
+            CHECK(g_card.now - start < 2 * Model::kFrameUs);
+        }
+        d.r3d = nullptr;
+        g.model.live_flags = 0;
+    }
     const uint32_t ctl = Model::at(gen9 ? reg::kPsCtrl : reg::kPfCtl), pos = Model::at(gen9 ? reg::kPsWinPos : reg::kPfWinPos);
     const uint32_t size = Model::at(gen9 ? reg::kPsWinSize : reg::kPfWinSize);
     const uint32_t k = d.icl() ? 2 : 1;
@@ -479,6 +505,18 @@ void test_gpu(Platform p, uint16_t device) {
     if (!d.info_hw->llc) cache_flush(out.cpu, 64);
     CHECK(Model::rd32(out.cpu + 8) == 0xc0ffee);
 
+    if (d.verx10() == 90) {
+        // Queue two batches while the render context is active, then report idle.
+        auto& rcs = g.model.eng[0];
+        const auto before = rcs.submits;
+        g.model.csb(rcs, reg::kCsIdleToActive, d.rcs->ctx_id);
+        CHECK(request_batch(*d.rcs, batch.gtt) && request_batch(*d.rcs, batch.gtt));
+        CHECK(rcs.submits == before && d.rcs->submitted != d.rcs->tail);
+        g.model.csb(rcs, reg::kCsActiveToIdle | reg::kCsComplete, d.rcs->ctx_id);
+        CHECK(engine_idle(*d.rcs) && rcs.submits == before + 1);
+        CHECK(seqno_done(*d.rcs) == d.rcs->seqno);
+    }
+
     // system memory for BOs, only in the PPGTT
     if (d.hw_sys_take) {
         uint64_t off = 0;
@@ -513,6 +551,7 @@ void test_gpu(Platform p, uint16_t device) {
     CHECK(g.model.eng[1].inhibited >= 2); // the first context and the one after the reset
 
     // flips within the pool
+    g_card.step = 50; // the plane latches on the next frame even at interval zero
     if (chv) CHECK(!d.hw_set_scanout && !d.hw_set_mode);
     else CHECK(d.hw_set_scanout(&d, static_cast<uint32_t>(d.scanout_align), false) && Model::at(reg::kPlaneSurf) == d.pool + d.scanout_align);
     CHECK(chv || !d.hw_set_scanout(&d, 4096 * 3, false) || !d.gen9());

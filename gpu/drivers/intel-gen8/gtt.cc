@@ -205,7 +205,11 @@ bool ppgtt_init(Device& d) {
         if (v == scratch_pte(d) || !(v & kPteP)) continue;
         // Firmware GGTT entries can lack the PPGTT write bit. Only the
         // framebuffer taken over by this driver needs write access.
-        if (at >= d.pool && at - d.pool < d.fb_bytes) v |= kPteRw;
+        // On Gen9 the display can see stale lines with the firmware's
+        // cache bits. Match the uncached PPGTT mappings of the rest of
+        // the scanout pool, including pages reused after a smaller mode.
+        if (at >= d.pool && at - d.pool < d.fb_bytes)
+            v = d.verx10() == 90 ? pte(v, false) : v | kPteRw;
         if (!d.ppgtt.map(at, v)) return d.fail("ppgtt: out of memory");
     }
     d.log("ppgtt: tables ", d.ppgtt.pages());

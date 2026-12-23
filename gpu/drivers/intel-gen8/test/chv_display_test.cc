@@ -6,6 +6,7 @@
 #include "drivers/intel-gen8/regs.h"
 #include "sinks.h"
 #include "drivers/intel-common/gmbus.h"
+#include "drivers/intel-common/render.h"
 
 #include <map>
 #include <stdio.h>
@@ -17,6 +18,12 @@ void* malloc(size_t n) { return ::malloc(n); }
 void free(void* p) { ::free(p); }
 }
 bool fb::xe::Sys::getenv_log() { return ::getenv("CHV_LOG") != nullptr; }
+
+// CHV uses its own plane hooks and never enters the shared render path.
+namespace fb::gen8 {
+bool before_gpu_read(Device&, const gpu::pipe::Mem&) { abort(); }
+bool gpu_idle(Device&) { abort(); }
+} // namespace fb::gen8
 
 namespace {
 

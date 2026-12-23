@@ -45,7 +45,8 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
                           bool spill) {
     const char* e = nullptr;
     const Gen& g = o.gen ? *o.gen : gfx12();
-    if (g.verx10 != 125 && g.verx10 != 120 && g.verx10 != 75 && g.verx10 != 70 && g.verx10 != 60) return "no code generation for this hardware generation";
+    if (g.verx10 != 125 && g.verx10 != 120 && g.verx10 != 90 && g.verx10 != 75 && g.verx10 != 70 && g.verx10 != 60)
+        return "no code generation for this hardware generation";
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
     const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;

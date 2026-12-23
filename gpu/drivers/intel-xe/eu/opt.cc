@@ -261,7 +261,8 @@ struct Pass {
 
     // A test of a register against zero whose flag serves one SEL becomes part of it
     void selects() {
-        if (!g.has(Op::kCsel)) return;
+        // Gen9 CSEL compares floats. Keep the integer zero test and predicated SEL for raw bits.
+        if (!g.has(Op::kCsel) || g.verx10 == 90) return;
         uint32_t test = kNoV, reader = kNoV, block = kNoV;
         bool one = false;
         auto close = [&] {

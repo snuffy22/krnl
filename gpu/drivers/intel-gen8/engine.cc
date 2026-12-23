@@ -13,7 +13,9 @@ namespace {
 constexpr uint32_t kRingBytes = 64 * 1024;
 constexpr uint32_t kGap = 128; // between tail and head
 constexpr uint32_t kMaxCommand = kRingBytes / 8, kMaxUnfenced = kRingBytes / 4;
-constexpr uint32_t kFenceDwords = 6 + 2, kInvalidateDwords = 6;
+constexpr uint32_t kFenceDwords = 6 + 2; // one PIPE_CONTROL and padding
+
+uint32_t invalidate_dwords(const Engine& e) { return e.render() && e.d->verx10() == 90 ? 12 : 6; }
 constexpr uint32_t kResetUs = 5000, kAnswerUs = 100000;
 constexpr uint32_t kCacheLine = 64;
 using intel::kHangLookUs;
@@ -99,6 +101,9 @@ void submit(Engine& e) {
 void kick(Engine& e) {
     csb_read(e);
     if (e.pending) return;
+    // On Gen9 a render lite restore can stall at the retiring batch's PIPE_CONTROL.
+    // Leave the live context alone and submit the accumulated tail once idle.
+    if (e.render() && e.d->verx10() == 90 && e.active) return;
     if (e.submitted != e.tail) return submit(e);
     if (!e.active && e.restore) {
         cpu_sync(e, image(e), kRingCtxDwords * 4);
@@ -130,10 +135,12 @@ uint32_t hws_gtt(const Engine& e, uint32_t dw) { return static_cast<uint32_t>(e.
 // Caches and TLBs drop what they hold before the next commands
 void emit_invalidate(Engine& e) {
     using namespace reg;
-    if (e.render())
+    if (e.render()) {
+        // WaPipeControlBeforeVFCacheInvalidation also applies to the ring.
+        if (e.d->verx10() == 90) pipe_control(e, 0);
         pipe_control(e, kPcCsStall | kPcTlbInvalidate | kPcInstInvalidate | kPcTexInvalidate | kPcVfInvalidate |
                      kPcConstInvalidate | kPcStateInvalidate | kPcWriteImm | kPcGgtt, hws_gtt(e, kHwsScratch));
-    else
+    } else
         flush_dw(e, kFlushTlb | kFlushStore, hws_gtt(e, kHwsScratch), 0), ring_put(e, kMiNoop), ring_put(e, kMiNoop);
     e.stale_tlb = false;
 }
@@ -142,7 +149,11 @@ void emit_fence(Engine& e) {
     using namespace reg;
     ++e.seqno, e.fenced = e.tail;
     (void)e.marks.push({e.seqno, e.tail}); // without memory for it a later one counts
-    if (e.render())
+    if (e.render() && e.d->verx10() == 90) {
+        // Gen9 can hang when a single PIPE_CONTROL flushes caches and writes the fence.
+        pipe_control(e, kPcCsStall | kPcRtFlush | kPcDepthCacheFlush | kPcDcFlush);
+        pipe_control(e, kPcCsStall | kPcFlushEnable | kPcWriteImm | kPcGgtt, hws_gtt(e, kHwsSeqno), e.seqno);
+    } else if (e.render())
         pipe_control(e, kPcCsStall | kPcRtFlush | kPcDepthCacheFlush | kPcDcFlush | kPcWriteImm | kPcGgtt,
                      hws_gtt(e, kHwsSeqno), e.seqno);
     else
@@ -296,7 +307,8 @@ bool ring_begin(Engine& e, uint32_t dwords) {
     const uint32_t unfenced = (e.tail - e.fenced) & (kRingBytes - 1);
     if (dwords && unfenced >= kMaxUnfenced && !close_fence(e, request_seqno(e))) return false;
     // Commands do not cross the end; room for the fence remains, and for the padding to 8 bytes.
-    const uint32_t bytes = (dwords + (e.stale_tlb ? kInvalidateDwords + 2 : 0u) + kFenceDwords + 2u) * 4u;
+    const uint32_t fence = kFenceDwords + (e.render() && e.d->verx10() == 90 ? 6u : 0u);
+    const uint32_t bytes = (dwords + (e.stale_tlb ? invalidate_dwords(e) + 2 : 0u) + fence + 2u) * 4u;
     const uint32_t left = kRingBytes - e.tail;
     if (bytes > kMaxCommand || !make_space(e, left < bytes ? left + bytes : bytes)) return false;
     e.work += dwords != 0;
@@ -360,7 +372,7 @@ void engine_tlb_invalidate(Device& d) {
 }
 
 bool request_batch(Engine& e, uint64_t va) {
-    if (!ring_begin(e, 3 + kInvalidateDwords)) return false;
+    if (!ring_begin(e, 3 + invalidate_dwords(e))) return false;
     if (e.render()) emit_invalidate(e); // the render caches hold what earlier batches read
     ring_put(e, reg::kMiBatchStart | reg::kBatchPpgtt);
     ring_put(e, static_cast<uint32_t>(va));

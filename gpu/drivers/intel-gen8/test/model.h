@@ -42,6 +42,7 @@ struct Model {
     static inline Model* self = nullptr;
     ModelEngine eng[2];
     bool icl = false;
+    bool gen9_wa = false;
     bool defer = false;       // the engine takes submissions on the next tick only
     uint32_t failing = 0;     // resets that time out
     uint32_t resets = 0, stray = 0;
@@ -181,6 +182,7 @@ struct Model {
 
     // 60 Hz on every pipe; the double buffered plane address latches at the frame's start
     static constexpr uint64_t kFrameUs = 16667;
+    uint32_t live_flags = 0;
     uint64_t frames = 0, src_frame = ~0ull, mixed = 0;
     bool logging = false;
     std::vector<std::pair<uint32_t, uint32_t>> log; // register writes while logging
@@ -191,7 +193,7 @@ struct Model {
         for (uint32_t p = 0; p < 3; ++p) {
             at(reg::kFrameCount + p * reg::kPipeStride) = static_cast<uint32_t>(f);
             at(reg::kFrameStamp + p * reg::kPipeStride) = static_cast<uint32_t>(f * kFrameUs); // start of the frame
-            at(reg::kPlaneSurfLive + p * reg::kPipeStride) = at(reg::kPlaneSurf + p * reg::kPipeStride);
+            at(reg::kPlaneSurfLive + p * reg::kPipeStride) = at(reg::kPlaneSurf + p * reg::kPipeStride) | live_flags;
         }
     }
 
@@ -237,8 +239,18 @@ struct Model {
         const uint32_t tail = rd32(img + kCtxTail * 4);
         CHECK(tail % 8 == 0 && tail < size);
         const uint64_t pml4 = uint64_t{rd32(img + kCtxPdp0Udw * 4)} << 32 | rd32(img + kCtxPdp0Ldw * 4);
+        bool null_pc = false, flushed = false;
+        constexpr uint32_t caches = reg::kPcRtFlush | reg::kPcDepthCacheFlush | reg::kPcDcFlush;
         while (head != tail) {
-            const uint32_t n = exec(e, [&](uint32_t i) { return rd32(ggtt(start + (head + 4 * i) % size)); }, pml4, false);
+            const auto dw = [&](uint32_t i) { return rd32(ggtt(start + (head + 4 * i) % size)); };
+            if (gen9_wa && dw(0) == reg::kPipeControl && (dw(1) & reg::kPcVfInvalidate)) CHECK(null_pc);
+            if (gen9_wa && dw(0) == reg::kPipeControl && (dw(1) & reg::kPcWriteImm) && !(dw(1) & reg::kPcVfInvalidate)) {
+                CHECK(flushed && !(dw(1) & caches));
+                CHECK((dw(1) & (reg::kPcCsStall | reg::kPcFlushEnable)) == (reg::kPcCsStall | reg::kPcFlushEnable));
+            }
+            flushed = dw(0) == reg::kPipeControl && dw(1) == (reg::kPcCsStall | caches);
+            null_pc = dw(0) == reg::kPipeControl && !(dw(1) | dw(2) | dw(3) | dw(4) | dw(5));
+            const uint32_t n = exec(e, dw, pml4, false);
             if (!n) break;
             head = (head + 4 * n) % size;
         }

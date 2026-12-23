@@ -266,7 +266,8 @@ bool ms_target(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& ou
     out.width = s.width, out.height = s.height, out.pitch = m.pitch, out.qpitch = m.rows;
     out.samples = s.samples, out.tiled_y = true, out.w_tiled = m.w_tiled, out.interleaved = out.mip_rows = !color;
     out = layer_of(out, s.layer);
-    if (!color && s.layers == 1 && !out.layer) out.qpitch = 0;
+    // HiZ selects the array layer after setup. Only single-layer storage can omit QPitch.
+    if (!color && s.depth == 1 && !out.layer) out.qpitch = 0;
     out.bytes = m.bytes(images(d, color, s.samples) * (out.layer + s.layers)), out.depth = s.layers;
     return true;
 }
