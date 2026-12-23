@@ -8,6 +8,15 @@
 .section .rodata, "a"
 #endif
 
+#ifdef KRNL_LIVE_ROOT_IMAGE
+.balign 16
+.global g_mod_live_root_start
+.global g_mod_live_root_end
+g_mod_live_root_start:
+    .incbin KRNL_LIVE_ROOT_IMAGE
+g_mod_live_root_end:
+#endif
+
 .balign 16
 .global g_mod_cons_srv_start
 .global g_mod_cons_srv_end

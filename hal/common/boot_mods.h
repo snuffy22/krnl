@@ -7,6 +7,9 @@
 #include "hal/hal.h"
 
 extern "C" {
+#ifdef KRNL_LIVE_ROOT
+extern const uint8_t g_mod_live_root_start[], g_mod_live_root_end[];
+#endif
 #ifdef KRNL_BOOT_TOOLS
 #define DECLARE_TOOL(name) extern const uint8_t g_mod_##name##_start[], g_mod_##name##_end[];
 KRNL_BOOT_TOOLS(DECLARE_TOOL)
@@ -157,6 +160,9 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
             mods[n++] = BootModule{name, start, static_cast<size_t>(end - start)};
         }
     };
+#ifdef KRNL_LIVE_ROOT
+    add("live-root.ext2", g_mod_live_root_start, g_mod_live_root_end);
+#endif
     add("init",      g_mod_init_start,      g_mod_init_end);
     add("cons-srv",  g_mod_cons_srv_start,  g_mod_cons_srv_end);
     add("blk-srv",   g_mod_blk_srv_start,   g_mod_blk_srv_end);

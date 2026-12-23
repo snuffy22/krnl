@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/file_position.h"
 #include "common/klog.h"
 #include "common/lru_cache.h"
 #include "common/fs_space.h"
@@ -24,10 +25,11 @@ using abi::wr_le32;
 // Fallback in-memory ext2 disk for non-VirtIO targets (ppc/mips64) when LBA 2048 has no ext2 superblock.
 constexpr uint32_t kMemDiskBlocks = 4096; // 4 MiB built-in fallback (mapped lazily only if needed)
 uint8_t* g_mem_disk = nullptr;
-uint8_t* g_tftp_disk = nullptr;
-size_t g_tftp_disk_bytes = 0; // the size of the downloaded image
+uint8_t* g_ram_image = nullptr;
+size_t g_ram_image_bytes = 0;
+const char* g_ram_image_source = nullptr;
 
-size_t mem_disk_bytes() { return g_tftp_disk ? g_tftp_disk_bytes : kMemDiskBlocks * 1024u; }
+size_t mem_disk_bytes() { return g_ram_image ? g_ram_image_bytes : kMemDiskBlocks * 1024u; }
 bool g_use_mem_disk = false;
 char g_ctl_resp[128] = "ok\n";
 
@@ -72,7 +74,7 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
     if (g_use_mem_disk) {
         const size_t max_sec = mem_disk_bytes() / 512u;
         if (part_sector >= max_sec) return false;
-        const uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+        const uint8_t* base = g_ram_image ? g_ram_image : g_mem_disk;
         if (!base) return false;
         const uint8_t* src = base + static_cast<size_t>(part_sector) * 512;
         for (size_t i = 0; i < 512; ++i) out[i] = src[i];
@@ -95,7 +97,7 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
     if (g_use_mem_disk) {
         const size_t max_sec = mem_disk_bytes() / 512u;
         if (part_sector >= max_sec) return false;
-        uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+        uint8_t* base = g_ram_image ? g_ram_image : g_mem_disk;
         if (!base) return false;
         uint8_t* dst = base + static_cast<size_t>(part_sector) * 512;
         for (size_t i = 0; i < 512; ++i) dst[i] = in[i];
@@ -191,7 +193,7 @@ struct Ext2Fs {
         if (g_use_mem_disk) {
             const size_t max_blk = mem_disk_bytes() / block_size;
             if (blk >= max_blk) return false;
-            uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+            uint8_t* base = g_ram_image ? g_ram_image : g_mem_disk;
             if (!base) return false;
             uint8_t* mem = base + static_cast<size_t>(blk) * block_size;
             if (is_write) {
@@ -246,7 +248,7 @@ struct Ext2Fs {
         if (!run_buf || bytes > kExt2RunBytes) return false;
         if (g_use_mem_disk) {
             const size_t max_blk = mem_disk_bytes() / block_size;
-            const uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
+            const uint8_t* base = g_ram_image ? g_ram_image : g_mem_disk;
             if (!base || blk >= max_blk || n > max_blk - blk) return false;
             __builtin_memcpy(run_buf, base + static_cast<size_t>(blk) * block_size, bytes);
             return true;
@@ -2024,17 +2026,41 @@ struct Ext2Fs {
             off += static_cast<size_t>(rn);
         }
         usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(tfd), 0, 0, 0, 311));
-        g_tftp_disk_bytes = bytes;
-        g_tftp_disk = ram;
+        g_ram_image_bytes = bytes;
+        g_ram_image = ram;
+        g_ram_image_source = "tftp";
+        g_use_mem_disk = true;
+        return true;
+    }
+
+    bool map_live_root() {
+        const int32_t fd = usr::p9_open(*ring, "/boot/live-root.ext2", abi::kOpenRead);
+        if (fd < 0) return false;
+        const uint64_t bytes = usr::file_size(*ring, fd, 0);
+        uint64_t va = 0;
+        abi::Sqe map = usr::make_sqe(abi::OpCode::kMap, static_cast<uint32_t>(fd), 0,
+                                    static_cast<uint32_t>(bytes),
+                                    abi::kMapFile | abi::kMapLazy | abi::kProtRead | abi::kProtWrite, 312);
+        map.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        const bool mapped = bytes >= 2048u && bytes <= 0xfffff000u && bytes % 512u == 0 &&
+                            usr::ring_call(*ring, map) == 0 && va != 0;
+        usr::close(*ring, fd);
+        if (!mapped) return false;
+        g_ram_image_bytes = static_cast<size_t>(bytes);
+        g_ram_image = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+        g_ram_image_source = "bootfs";
         g_use_mem_disk = true;
         return true;
     }
 
     // Without a volume, /ext2 is in memory.
-    bool mount(bool rw, bool tftp) {
-        bool ok = blk_fd >= 0 && blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u, sb_raw) &&
+    bool mount(bool rw, bool tftp, bool live) {
+        if (live && !map_live_root()) return false;
+        const bool ok = (g_use_mem_disk || blk_fd >= 0) &&
+                  blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u, sb_raw) &&
                   blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u + 1u, sb_raw + 512) &&
                   readable(sb_raw);
+        if (live && !ok) return false;
         read_only = !ok ? nullptr : rw ? why_read_only(sb_raw) : "not mounted with rw";
         orphans_released = false;
         if (read_only && rw) usr::KlogLine(*ring).s("[ext2] mounted read only: ").s(read_only);
@@ -2303,8 +2329,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : kRoot;
     const bool tftp = args.dev && usr::volume::same(args.dev, "tftp", 5, false);
-    const int32_t blk_fd = tftp ? -1 : args.open(ring);
-    if (args.dev && blk_fd < 0 && !args.root) usr::exit(ring, 1);
+    const bool live = args.dev && usr::volume::same(args.dev, "bootfs", 7, false);
+    const int32_t blk_fd = tftp || live ? -1 : args.open(ring);
+    if (args.dev && blk_fd < 0 && !args.root && !live) usr::exit(ring, 1);
 
     static Ext2Fs fs{};
     fs.ring = &ring;
@@ -2314,7 +2341,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fs.shm_buf = shm_buf;
     fs.run_shm_id = run_ok ? static_cast<uint32_t>(run_shm_id) : 0u;
     fs.run_buf = run_ok ? reinterpret_cast<uint8_t*>(run_va) : nullptr;
-    if (!fs.mount(args.rw, tftp) && !args.root && args.dev) usr::exit(ring, 1);
+    if (!fs.mount(args.rw, tftp, live) && (live || (!args.root && args.dev))) usr::exit(ring, 1);
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
@@ -2465,7 +2492,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.shm_id == 0 || !client_page) {
                 reply_status = abi::kErrInval;
             } else if (fid == usr::kFsSpaceFid) {
-                const char* source = g_use_mem_disk ? (g_tftp_disk ? "tftp" : "ramdisk") : args.dev;
+                const char* source = g_use_mem_disk ? (g_ram_image_source ? g_ram_image_source : "ramdisk") : args.dev;
                 reply_status = usr::read_fs_space(msg, client_page,
                     {.blocks = fs.blocks_count, .free_blocks = fs.free_blocks_count,
                      .available_blocks = fs.free_blocks_count, .inodes = fs.inodes_count,
