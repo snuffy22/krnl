@@ -227,32 +227,54 @@ HW_HOST=192.168.1.56 scripts/hw-serial.sh 30 "cat /dev/fb0/ctl"
   `/dev/klog`: a lost GPU channel is not seen over telnet.
 - The shell prompt is `$ ` instead of `krnl$ `; `HW_UNTIL` works as before.
 
-### Last-level cache counters on Intel x86_64
+### Hardware performance counters on Intel x86_64
 
-With uid 0 or `kCapSuper`, select the logical CPU used by the workload. For example, on
-the i5-2500K, run the following commands around work pinned to CPU 2.
+With uid 0 or `kCapSuper`, select the logical CPU used by the workload. For example,
+on the i5-2500K, run these commands around work pinned to CPU 2.
 
 ```sh
-echo "llc on 2" > /proc/perf
+echo "pmu on 2" > /proc/perf
 cat /proc/perf
 # Run the pinned workload here.
 cat /proc/perf
-echo "llc off 2" > /proc/perf
+echo "pmu off 2" > /proc/perf
 ```
 
-The `llc cpu=2` line gives cumulative `refs` and `misses` since enable and the miss
-fraction in basis points (`miss_bp=1203` means 12.03%). The rate is omitted when the
-denominator is zero or the scaling would overflow. For an interval, subtract both
-counts before dividing. A read leaves the event counters running. Stop them when
-finished. These commands are independent of the PC sampler.
+Check that both reads return a `pmu cpu=2` line. Reads leave counting active.
+Subtract the first snapshot from the second **before** computing ratios.
+Skip ratios with zero denominators.
+
+| Field | User-mode event |
+|---|---|
+| `instructions` | Retired instructions |
+| `cycles` | Unhalted core cycles at the actual clock rate |
+| `ref_cycles` | Unhalted reference cycles at the TSC rate |
+| `branches` | Retired branches |
+| `branch_misses` | Retired mispredicted branches |
+| `refs` | Last-level cache references |
+| `misses` | Last-level cache misses |
+
+IPC is instructions / cycles. On Sandy Bridge, average active MHz is TSC MHz
+times cycles / ref_cycles. Divide branch_misses by branches for the branch
+miss fraction, and multiply misses / instructions by 1000 for LLC misses per
+thousand instructions. Divide cycles by the workload's operation count for
+cycles per operation.
+
+The full group needs four free programmable selectors, three free fixed
+counters and the architectural events advertised by CPUID leaf 0xA.
+For just the cache events, use `llc on 2` and `llc off 2` instead. This
+requires only selectors 0 and 1 and produces the original `llc cpu=2` line.
+The two groups are mutually exclusive on the same CPU. Stop with the same
+command family that started the counters. Both modes include the cumulative
+cache miss fraction in basis points (`miss_bp=1203` means 12.03%) when the
+denominator is nonzero and scaling fits. Both work independently of PC sampling.
 
 The counters include user-mode activity from every task running on that CPU.
 On Sandy Bridge, [Intel's event table](https://github.com/intel/perfmon/blob/main/SNB/events/sandybridge_core.json)
 describes `LONGEST_LAT_CACHE.REFERENCE` and `LONGEST_LAT_CACHE.MISS` as core demand
 requests to the last-level cache. Hardware prefetching can affect both counts.
-The HAL checks CPUID leaf 0xA for both architectural events and requires unused
-event selectors 0 and 1. It leaves the counter values in place and measures deltas
-modulo the reported width. Keep intervals shorter than one counter wrap.
+The HAL leaves counter values in place and measures deltas modulo each bank's
+reported width. Stop and restart before a counter wraps over a full range.
 
 ### The DG1 machine
 

@@ -624,11 +624,11 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=a
 build/test-cpu-power
 rm -f build/test-cpu-power
 
-echo "=== Intel last-level cache counters (host) ==="
+echo "=== Intel performance counters (host) ==="
 g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
-    -fno-sanitize-recover=undefined -Iinclude -I. -o build/test-llc scripts/test-llc.cc
-build/test-llc
-rm -f build/test-llc
+    -fno-sanitize-recover=undefined -Iinclude -I. -o build/test-pmu scripts/test-pmu.cc
+build/test-pmu
+rm -f build/test-pmu
 
 echo "=== Kernel-only AMD K7 SYSCFG and IORR allow-list (host) ==="
 g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -Iinclude -I. \

@@ -1008,15 +1008,15 @@ int32_t hw_reg_status(int32_t rc) {
 }
 
 // Runs a HAL register operation locally or by IPI into the CPU's mailbox.
-int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write, hal::LlcOp llc, bool kernel) {
-    const bool cache = llc != hal::LlcOp::kNone;
-    if (kernel && (cache || !g_hal->cpu_reg_kernel)) return abi::kErrNotImpl;
-    if (!kernel && (cache ? !g_hal->llc : (write ? !g_hal->cpu_reg_write : !g_hal->cpu_reg_read))) return abi::kErrNotImpl;
+int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write, hal::PmuOp pmu, bool kernel) {
+    const bool monitor = pmu != hal::PmuOp::kNone;
+    if (kernel && (monitor || !g_hal->cpu_reg_kernel)) return abi::kErrNotImpl;
+    if (!kernel && (monitor ? !g_hal->pmu : (write ? !g_hal->cpu_reg_write : !g_hal->cpu_reg_read))) return abi::kErrNotImpl;
     if (!g_online_cpus.test(cpu)) {
         return abi::kErrNoEnt;
     }
     const hal::CpuId me = current_cpu();
-    if (cpu == me && cache) return hw_reg_status(llc_local(g_per_cpu[cpu], llc));
+    if (cpu == me && monitor) return hw_reg_status(pmu_local(g_per_cpu[cpu], pmu));
     if (cpu == me && kernel) return hw_reg_status(g_hal->cpu_reg_kernel(reg, val, write));
     if (cpu == me) return hw_reg_status(write ? g_hal->cpu_reg_write(reg, *val) : g_hal->cpu_reg_read(reg, val));
     if (!g_hal->ipi_send) return abi::kErrNotImpl;
@@ -1031,7 +1031,7 @@ int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write, hal:
         g_cpu_reg_lock.unlock();
         return abi::kErrBusy; // the last request timed out and still owns the mailbox
     }
-    pc.llc_op = llc;
+    pc.pmu_op = pmu;
     pc.reg_num = reg, pc.reg_write = write, pc.reg_kernel = kernel, pc.reg_val = *val;
     const uint32_t seq = pc.reg_req_seq + 1u;
     __atomic_store_n(&pc.reg_req_seq, seq, __ATOMIC_RELEASE);

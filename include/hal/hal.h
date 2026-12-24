@@ -250,10 +250,11 @@ struct CpuTopology {
     uint32_t valid;
 };
 
-enum class LlcOp : uint8_t { kNone, kStart, kRead, kStop };
-struct LlcCounters {
-    uint64_t refs, misses;
-    uint64_t base_refs, base_misses, mask, added;
+enum class PmuOp : uint8_t { kNone, kStartLlc, kStart, kRead, kStopLlc, kStop };
+struct PmuCounters {
+    enum Index { kRefs, kMisses, kBranches, kMispredicts, kInstructions, kCycles, kRefCycles, kCount };
+    uint64_t base[kCount], value[kCount];
+    uint64_t mask, fixed_mask, added;
 };
 
 // Result of the optional hardware register ops below.
@@ -462,8 +463,8 @@ struct HalOps {
     int32_t (*cpu_reg_write)(uint32_t reg, uint64_t value) = nullptr;
     // Kernel-only registers on the calling CPU, never for user requests (i386: the AMD K7 SYSCFG and IORRs).
     int32_t (*cpu_reg_kernel)(uint32_t reg, uint64_t* val, bool write) = nullptr;
-    // Kernel-only last-level cache monitoring on the calling CPU.
-    int32_t (*llc)(LlcOp op, LlcCounters& counters) = nullptr;
+    // Kernel-only performance monitoring on the calling CPU.
+    int32_t (*pmu)(PmuOp op, PmuCounters& counters) = nullptr;
     // Reads a platform sideband register; space is interpreted by the arch HAL (x86: AMD SMN).
     int32_t (*sideband_read)(uint32_t space, uint32_t node, uint32_t addr, uint32_t* out) = nullptr;
     // Broadcast TLB invalidation for coprocessors sharing the CPU's ASID space (Apple AGX): asid 0xFFFF drops all,

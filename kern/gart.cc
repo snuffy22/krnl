@@ -65,7 +65,7 @@ uint32_t hw_cpu_count() {
 // Online CPU number i
 bool hw_msr(uint32_t i, uint32_t msr, uint64_t* v, bool write) {
     for (const uint32_t cpu : g_online_cpus)
-        if (!i--) return cpu_reg_on(cpu, msr, v, write, hal::LlcOp::kNone, true) == 0;
+        if (!i--) return cpu_reg_on(cpu, msr, v, write, hal::PmuOp::kNone, true) == 0;
     return false;
 }
 void* hw_alloc(size_t bytes) {
