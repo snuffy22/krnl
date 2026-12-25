@@ -1,0 +1,109 @@
+--- a/src/btop_draw.cpp
++++ b/src/btop_draw.cpp
+@@ -627,5 +627 @@
+-			out += Mv::to(button_y, x + 10) + title_left + Theme::c("hi_fg") + Fx::b + 'm' + Theme::c("title") + "enu" + Fx::ub + title_right;
+-			Input::mouse_mappings["m"] = {button_y, x + 11, 1, 4};
+-			out += Mv::to(button_y, x + 16) + title_left + Theme::c("hi_fg") + Fx::b + 'p' + Theme::c("title") + "reset "
+-				+ (!Config::current_preset.has_value() ? "*" : to_string(Config::current_preset.value())) + Fx::ub + title_right;
+-			Input::mouse_mappings["p"] = {button_y, x + 17, 1, 8};
++			out += Mv::to(button_y, x + 10) + title_left + Theme::c("hi_fg") + "? help   q quit" + title_right;
+@@ -1001 +997 @@
+-				if (gpus[i].supported_functions.mem_total) {
++				if (gpus[i].supported_functions.mem_total and gpus[i].supported_functions.mem_used) {
+@@ -1014 +1010 @@
+-					out += ' ' + Theme::g("cached").at(clamp(safeVal(gpus[i].gpu_percent, "gpu-pwr-totals"s).back(), 0ll, 100ll))
++					out += ' ' + Theme::c("main_fg")
+@@ -1141,5 +1137,4 @@
+-			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR " + pwr_meter(safeVal(gpu.gpu_percent, "gpu-pwr-totals"s).back())
+-				+ Theme::g("cached").at(clamp(safeVal(gpu.gpu_percent, "gpu-pwr-totals"s).back(), 0ll, 100ll))
+-				+ fmt::format("{:>5.{}f}", gpu.pwr_usage / 1000.0, gpu.pwr_usage < 10'000 ? 2 : gpu.pwr_usage < 100'000 ? 1 : 0) + Theme::c("main_fg") + 'W';
+-			if (gpu.supported_functions.pwr_state and gpu.pwr_state != 32) // NVML_PSTATE_UNKNOWN; unsupported or non-nvidia card
+-				out += std::string(" P-state: ") + (gpu.pwr_state > 9 ? "" : " ") + 'P' + Theme::g("cached").at(clamp(gpu.pwr_state, 0ll, 100ll)) + to_string(gpu.pwr_state);
++			const auto [hotspot, unit] = celsius_to(gpu.hotspot, temp_scale);
++			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR "
++				+ rjust(to_string(gpu.pwr_usage / 1000), 4) + " W"
++				+ rjust("Hotspot " + to_string(hotspot) + unit, b_width - 12);
+@@ -1170,2 +1165,2 @@
+-					+  Symbols::h_line + Theme::c("title") + "Used:" + Theme::c("div_line")
+-					+  Symbols::h_line*(b_width/2+b_width%2-9-used_memory_string.size()) + Theme::c("title") + used_memory_string + Theme::c("div_line") + Symbols::h_line + Symbols::div_right
++					+  Symbols::h_line + Theme::c("title") + "Buffers:" + Theme::c("div_line")
++					+  Symbols::h_line*(b_width/2+b_width%2-12-used_memory_string.size()) + Theme::c("title") + used_memory_string + Theme::c("div_line") + Symbols::h_line + Symbols::div_right
+@@ -1338,3 +1332,0 @@
+-				out += Mv::to(y, x + width - 6) + Fx::ub + Theme::c("mem_box") + Symbols::title_left + (io_mode ? Fx::b : "") + Theme::c("hi_fg")
+-				+ 'i' + Theme::c("title") + 'o' + Fx::ub + Theme::c("mem_box") + Symbols::title_right;
+-				Input::mouse_mappings["i"] = {y, x + width - 5, 1, 2};
+@@ -1539,15 +1531 @@
+-				+ uresize(selected_iface, MAX_IFNAMSIZ) + Theme::c("hi_fg") + " n" + Symbols::right + title_right
+-				+ Mv::to(y, x+width - i_size - 15) + title_left + Theme::c("hi_fg") + (safeVal(net.stat, "download"s).offset + safeVal(net.stat, "upload"s).offset > 0 ? Fx::b : "") + 'z'
+-				+ Theme::c("title") + "ero" + title_right;
+-			Input::mouse_mappings["b"] = {y, x+width - i_size - 8, 1, 3};
+-			Input::mouse_mappings["n"] = {y, x+width - 6, 1, 3};
+-			Input::mouse_mappings["z"] = {y, x+width - i_size - 14, 1, 4};
+-			if (width - i_size - 20 > 6) {
+-				out += Mv::to(y, x+width - i_size - 21) + title_left + Theme::c("hi_fg") + (net_auto ? Fx::b : "") + 'a' + Theme::c("title") + "uto" + title_right;
+-				Input::mouse_mappings["a"] = {y, x+width - i_size - 20, 1, 4};
+-			}
+-			if (width - i_size - 20 > 13) {
+-				out += Mv::to(y, x+width - i_size - 27) + title_left + Theme::c("title") + (net_sync ? Fx::b : "") + 's' + Theme::c("hi_fg")
+-					+ 'y' + Theme::c("title") + "nc" + title_right;
+-				Input::mouse_mappings["y"] = {y, x+width - i_size - 26, 1, 4};
+-			}
++				+ uresize(selected_iface, MAX_IFNAMSIZ) + Theme::c("hi_fg") + " n" + Symbols::right + title_right;
+@@ -1920,12 +1897,0 @@
+-			if (width > 60 + sort_len) {
+-			    fmt::format_to(std::back_inserter(out), "{}{}{}{}{}{}{}{}{}{}{}",
+-					Mv::to(y, sort_pos - 32), title_left, pause_proc_list ? Fx::b : "",
+-					Theme::c("title"), "pa", Theme::c("hi_fg"), 'u', Theme::c("title"), "se",
+-			    	Fx::ub, title_right);
+-			    Input::mouse_mappings["u"] = {y, sort_pos - 31, 1, 5};
+-			}
+-			if (width > 55 + sort_len) {
+-				out += Mv::to(y, sort_pos - 25) + title_left + (Config::getB("proc_per_core") ? Fx::b : "") + Theme::c("title")
+-					+ "per-" + Theme::c("hi_fg") + 'c' + Theme::c("title") + "ore" + Fx::ub + title_right;
+-				Input::mouse_mappings["c"] = {y, sort_pos - 24, 1, 8};
+-			}
+@@ -1937,5 +1902,0 @@
+-			if (width > 35 + sort_len) {
+-				out += Mv::to(y, sort_pos - 6) + title_left + (Config::getB("proc_tree") ? Fx::b : "") + Theme::c("title") + "tre"
+-					+ Theme::c("hi_fg") + 'e' + Fx::ub + title_right;
+-				Input::mouse_mappings["e"] = {y, sort_pos - 5, 1, 4};
+-			}
+@@ -1951 +1911,0 @@
+-			const string t_color = (selected == 0 ? Theme::c("inactive_fg") : Theme::c("title"));
+@@ -1953,28 +1913 @@
+-			int mouse_x = x + 14;
+-			out += Mv::to(y + height - 1, x + 1) + title_left_down + Fx::b + hi_color + up_button + Theme::c("title") + " select " + down_button + Fx::ub + title_right_down
+-				+ title_left_down + Fx::b + t_color + "info " + hi_color + Symbols::enter + Fx::ub + title_right_down;
+-				if (selected > 0) Input::mouse_mappings["info_enter"] = {y + height - 1, mouse_x, 1, 6};
+-				mouse_x += 8;
+-			if (width > 60) {
+-				out += title_left_down + Fx::b + hi_color + 't' + t_color + "erminate" + Fx::ub + title_right_down;
+-				if (selected > 0) Input::mouse_mappings["t"] = {y + height - 1, mouse_x, 1, 9};
+-				mouse_x += 11;
+-			}
+-			if (width > 55) {
+-				out += title_left_down + Fx::b + hi_color + (vim_keys ? 'K' : 'k') + t_color + "ill" + Fx::ub + title_right_down;
+-				if (selected > 0) Input::mouse_mappings[vim_keys ? "K" : "k"] = {y + height - 1, mouse_x, 1, 4};
+-				mouse_x += 6;
+-			}
+-			out += title_left_down + Fx::b + hi_color + 's' + t_color + "ignals" + Fx::ub + title_right_down;
+-			if (selected > 0) Input::mouse_mappings["s"] = {y + height - 1, mouse_x, 1, 7};
+-		    mouse_x += 9;
+-		    out += title_left_down + Fx::b + hi_color + 'N' + t_color + "ice" + Fx::ub + title_right_down;
+-		    if (selected > 0) Input::mouse_mappings["N"] = {y + height -1, mouse_x, 1, 5};
+-			mouse_x += 6;
+-			if (width > 72) {
+-			    fmt::format_to(std::back_inserter(out), "{}{}{}{}{}{}{}{}",
+-			    	title_left_down, follow_process ? Fx::b : "",
+-			    	hi_color, 'F', t_color, "ollow",
+-			    	Fx::ub, title_right_down);
+-			    if (selected > 0) Input::mouse_mappings["F"] = {y + height - 1, mouse_x, 1, 6};
+-			}
++			out += Mv::to(y + height - 1, x + 1) + title_left_down + Fx::b + hi_color + up_button + Theme::c("title") + " select " + down_button + Fx::ub + title_right_down;
+@@ -2366 +2299 @@
+-			static const bool hasCpuHz = not Cpu::get_cpuHz().empty();
++			const bool hasCpuHz = not Cpu::get_cpuHz().empty();
+--- a/src/btop_shared.hpp
++++ b/src/btop_shared.hpp
+@@ -165,0 +166 @@
++		int hotspot = 0;

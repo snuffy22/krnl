@@ -803,6 +803,10 @@ ifeq ($(ARCH),i860)
 EXT2_CXX_TOOLS += fptest
 endif
 
+ifeq ($(ARCH):$(BTOP),x86_64:1)
+EXT2_CXX_TOOLS += btop
+endif
+
 EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
 ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_stat.elf
@@ -4517,5 +4521,9 @@ test: test-access test-calendar test-input test-gl-lists test-glgears
 
 clean:
 	rm -rf build
+
+ifeq ($(ARCH),x86_64)
+include user/btop/build.mk
+endif
 
 -include $(shell find build/$(ARCH) $(BUILD_DIR) -name '*.d' 2>/dev/null)
