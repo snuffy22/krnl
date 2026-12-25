@@ -194,9 +194,12 @@ static bool gpu_sample(vector<Gpu::gpu_info> &devices) {
     auto &gpu = devices.front();
     gpu.gpu_clock_speed = clock;
     gpu.mem_total = mib * 1048576LL;
-    if (Gpu::gpu_b_height_offsets.empty() || gpu.supported_functions.mem_used != (kib >= 0)) {
+    gpu.fan_rpm = metric(" fan_rpm=");
+    gpu.video_pct = metric(" vcn_busy=");
+    const int height = (kib >= 0 ? 5 : 3) + (gpu.fan_rpm >= 0 || gpu.video_pct >= 0);
+    if (Gpu::gpu_b_height_offsets.empty() || Gpu::gpu_b_height_offsets.front() != height) {
         gpu.supported_functions.mem_used = kib >= 0;
-        Gpu::gpu_b_height_offsets = {kib >= 0 ? 5 : 3};
+        Gpu::gpu_b_height_offsets = {height};
         Runner::redraw = true;
     }
     auto &history = gpu.gpu_percent.at("gpu-vram-totals");

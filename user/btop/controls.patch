@@ -13,7 +13,7 @@
 @@ -1014 +1010 @@
 -					out += ' ' + Theme::g("cached").at(clamp(safeVal(gpus[i].gpu_percent, "gpu-pwr-totals"s).back(), 0ll, 100ll))
 +					out += ' ' + Theme::c("main_fg")
-@@ -1141,5 +1137,4 @@
+@@ -1141,5 +1137,9 @@
 -			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR " + pwr_meter(safeVal(gpu.gpu_percent, "gpu-pwr-totals"s).back())
 -				+ Theme::g("cached").at(clamp(safeVal(gpu.gpu_percent, "gpu-pwr-totals"s).back(), 0ll, 100ll))
 -				+ fmt::format("{:>5.{}f}", gpu.pwr_usage / 1000.0, gpu.pwr_usage < 10'000 ? 2 : gpu.pwr_usage < 100'000 ? 1 : 0) + Theme::c("main_fg") + 'W';
@@ -23,16 +23,21 @@
 +			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR "
 +				+ rjust(to_string(gpu.pwr_usage / 1000), 4) + " W"
 +				+ rjust("Hotspot " + to_string(hotspot) + unit, b_width - 12);
-@@ -1170,2 +1165,2 @@
++			if (gpu.fan_rpm >= 0 or gpu.video_pct >= 0) {
++				const string fan = gpu.fan_rpm >= 0 ? "Fan " + to_string(gpu.fan_rpm) + " RPM" : "";
++				const string video = gpu.video_pct >= 0 ? "Video " + to_string(gpu.video_pct) + "%" : "";
++				out += Mv::to(b_y + ++rows_used, b_x + 1) + fan + rjust(video, b_width - 2 - fan.size());
++			}
+@@ -1170,2 +1170,2 @@
 -					+  Symbols::h_line + Theme::c("title") + "Used:" + Theme::c("div_line")
 -					+  Symbols::h_line*(b_width/2+b_width%2-9-used_memory_string.size()) + Theme::c("title") + used_memory_string + Theme::c("div_line") + Symbols::h_line + Symbols::div_right
 +					+  Symbols::h_line + Theme::c("title") + "Buffers:" + Theme::c("div_line")
 +					+  Symbols::h_line*(b_width/2+b_width%2-12-used_memory_string.size()) + Theme::c("title") + used_memory_string + Theme::c("div_line") + Symbols::h_line + Symbols::div_right
-@@ -1338,3 +1332,0 @@
+@@ -1338,3 +1337,0 @@
 -				out += Mv::to(y, x + width - 6) + Fx::ub + Theme::c("mem_box") + Symbols::title_left + (io_mode ? Fx::b : "") + Theme::c("hi_fg")
 -				+ 'i' + Theme::c("title") + 'o' + Fx::ub + Theme::c("mem_box") + Symbols::title_right;
 -				Input::mouse_mappings["i"] = {y, x + width - 5, 1, 2};
-@@ -1539,15 +1531 @@
+@@ -1539,15 +1536 @@
 -				+ uresize(selected_iface, MAX_IFNAMSIZ) + Theme::c("hi_fg") + " n" + Symbols::right + title_right
 -				+ Mv::to(y, x+width - i_size - 15) + title_left + Theme::c("hi_fg") + (safeVal(net.stat, "download"s).offset + safeVal(net.stat, "upload"s).offset > 0 ? Fx::b : "") + 'z'
 -				+ Theme::c("title") + "ero" + title_right;
@@ -49,7 +54,7 @@
 -				Input::mouse_mappings["y"] = {y, x+width - i_size - 26, 1, 4};
 -			}
 +				+ uresize(selected_iface, MAX_IFNAMSIZ) + Theme::c("hi_fg") + " n" + Symbols::right + title_right;
-@@ -1920,12 +1897,0 @@
+@@ -1920,12 +1902,0 @@
 -			if (width > 60 + sort_len) {
 -			    fmt::format_to(std::back_inserter(out), "{}{}{}{}{}{}{}{}{}{}{}",
 -					Mv::to(y, sort_pos - 32), title_left, pause_proc_list ? Fx::b : "",
@@ -62,15 +67,15 @@
 -					+ "per-" + Theme::c("hi_fg") + 'c' + Theme::c("title") + "ore" + Fx::ub + title_right;
 -				Input::mouse_mappings["c"] = {y, sort_pos - 24, 1, 8};
 -			}
-@@ -1937,5 +1902,0 @@
+@@ -1937,5 +1907,0 @@
 -			if (width > 35 + sort_len) {
 -				out += Mv::to(y, sort_pos - 6) + title_left + (Config::getB("proc_tree") ? Fx::b : "") + Theme::c("title") + "tre"
 -					+ Theme::c("hi_fg") + 'e' + Fx::ub + title_right;
 -				Input::mouse_mappings["e"] = {y, sort_pos - 5, 1, 4};
 -			}
-@@ -1951 +1911,0 @@
+@@ -1951 +1916,0 @@
 -			const string t_color = (selected == 0 ? Theme::c("inactive_fg") : Theme::c("title"));
-@@ -1953,28 +1913 @@
+@@ -1953,28 +1918 @@
 -			int mouse_x = x + 14;
 -			out += Mv::to(y + height - 1, x + 1) + title_left_down + Fx::b + hi_color + up_button + Theme::c("title") + " select " + down_button + Fx::ub + title_right_down
 -				+ title_left_down + Fx::b + t_color + "info " + hi_color + Symbols::enter + Fx::ub + title_right_down;
@@ -100,10 +105,10 @@
 -			    if (selected > 0) Input::mouse_mappings["F"] = {y + height - 1, mouse_x, 1, 6};
 -			}
 +			out += Mv::to(y + height - 1, x + 1) + title_left_down + Fx::b + hi_color + up_button + Theme::c("title") + " select " + down_button + Fx::ub + title_right_down;
-@@ -2366 +2299 @@
+@@ -2366 +2304 @@
 -			static const bool hasCpuHz = not Cpu::get_cpuHz().empty();
 +			const bool hasCpuHz = not Cpu::get_cpuHz().empty();
 --- a/src/btop_shared.hpp
 +++ b/src/btop_shared.hpp
 @@ -165,0 +166 @@
-+		int hotspot = 0;
++		int hotspot = 0, fan_rpm = -1, video_pct = -1;
