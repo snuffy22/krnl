@@ -29,7 +29,7 @@ struct SmuState {
 };
 
 struct SmuMetrics {
-    uint32_t gfx_mhz, mem_mhz, busy_pct, socket_w, edge_c, hotspot_c;
+    uint32_t gfx_mhz, mem_mhz, busy_pct, socket_w, edge_c, hotspot_c, fan_rpm, vcn_pct;
 };
 
 // Use only a validated stock ROM table with its own board settings.

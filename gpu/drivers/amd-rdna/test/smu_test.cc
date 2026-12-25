@@ -140,10 +140,17 @@ int main() {
     auto* t = ram + d.smu.metrics / 4;
     t[0] = abi::cpu_to_le32(1892), t[2] = abi::cpu_to_le32(1000), t[16] = abi::cpu_to_le32(40u << 16 | 97u);
     t[18] = abi::cpu_to_le32(65u << 16 | 125u), t[19] = abi::cpu_to_le32(77);
+    t[30] = abi::cpu_to_le32(1450u << 16 | 0x3701u);
+    t[37] = abi::cpu_to_le32(0x10040021u);
     assert(smu_metrics_navi23(d, m) && sent == 7 && log[6][0] == 0x12 && log[6][1] == 5);
     assert(m.gfx_mhz == 1892 && m.mem_mhz == 1000 && m.busy_pct == 97 && m.socket_w == 125 && m.edge_c == 65 && m.hotspot_c == 77);
+    assert(m.fan_rpm == 1450 && m.vcn_pct == 33);
+    d.smu.version = 0x3b2200;
+    t[25] = abi::cpu_to_le32(0x1200u);
+    t[32] = abi::cpu_to_le32(0x08030064u);
+    assert(smu_metrics_navi23(d, m) && m.fan_rpm == 0 && m.vcn_pct == 100);
     refuse = 0x12;
-    assert(!smu_metrics_navi23(d, m) && sent == 8 && d.smu.response == 0xfd);
-    assert(!smu_metrics_navi23(d, m) && sent == 8);
+    assert(!smu_metrics_navi23(d, m) && sent == 9 && d.smu.response == 0xfd);
+    assert(!smu_metrics_navi23(d, m) && sent == 9);
     std::puts("RDNA SMU tests passed");
 }

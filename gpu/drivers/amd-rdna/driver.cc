@@ -173,6 +173,8 @@ void status(FbDev* self, gpu::Vec<char>& out) {
             hex(" socket_w=", m.socket_w);
             hex(" edge_c=", m.edge_c);
             hex(" hotspot_c=", m.hotspot_c);
+            if (m.fan_rpm != 0xffffu) hex(" fan_rpm=", m.fan_rpm);
+            if (m.vcn_pct <= 100) hex(" vcn_busy=", m.vcn_pct);
         } else if (d.smu.metrics && d.smu.response == 1) {
             hex(" raw_gfx=", m.gfx_mhz);
             hex(" raw_mem=", m.mem_mhz);

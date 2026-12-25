@@ -173,7 +173,7 @@ void smu_init_navi23(Device& d) {
     if (!page) return;
     // A firmware success response without a DMA must not expose stale VRAM.
     auto* table = reinterpret_cast<volatile uint32_t*>(d.vram + page);
-    for (unsigned i = 0; i < 20; ++i) table[i] = 0;
+    for (unsigned i = 0; i < 38; ++i) table[i] = 0; // through V2 VcnActivityPercentage
     d.flush();
     const uint64_t mc = d.mc + page;
     if (!send(0xe, static_cast<uint32_t>(mc >> 32)) || !send(0xf, static_cast<uint32_t>(mc))) return;
@@ -210,7 +210,11 @@ bool smu_metrics_navi23(Device& d, SmuMetrics& out) {
     const auto* table = reinterpret_cast<const volatile uint32_t*>(d.vram + s.metrics);
     auto word = [&](uint32_t i) { return abi::le32_to_cpu(table[i]); };
     const uint32_t power = word(18);
-    out = {word(0), word(2), word(16) & 0xffffu, power & 0xffffu, power >> 16, word(19) & 0xffffu};
+    // On MP1 11.0.12 the V2 table adds 20 bytes of throttling data
+    // before CurrFanSpeed and the combined VCN activity percentage.
+    const unsigned extra = s.version >= 0x3b2300 ? 5 : 0;
+    out = {word(0), word(2), word(16) & 0xffffu, power & 0xffffu, power >> 16, word(19) & 0xffffu,
+           word(25 + extra) >> 16, word(32 + extra) & 0xffffu};
     return out.gfx_mhz && out.gfx_mhz < 10000 && out.mem_mhz < 10000 && out.busy_pct <= 100;
 }
 
