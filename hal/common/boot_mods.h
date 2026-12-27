@@ -8,9 +8,9 @@
 
 extern "C" {
 #ifdef KRNL_BOOT_TOOLS
-#define DECLARE_TOOL(name) extern const uint8_t g_mod_##name##_start[], g_mod_##name##_end[];
+#define DECLARE_TOOL(symbol, name) extern const uint8_t g_mod_##symbol##_start[], g_mod_##symbol##_end[];
 KRNL_BOOT_TOOLS(DECLARE_TOOL)
-DECLARE_TOOL(sysinfo)
+DECLARE_TOOL(sysinfo, sysinfo)
 #undef DECLARE_TOOL
 #endif
 extern const uint8_t g_mod_init_start[];
@@ -270,13 +270,15 @@ template <class Add> constexpr void each_boot_module(Add add) {
     add("bcm-temp-drv", g_mod_bcm_temp_drv_start, g_mod_bcm_temp_drv_end);
 #endif
 #ifdef KRNL_BOOT_TOOLS
-#define ADD_TOOL(name) add(#name, g_mod_##name##_start, g_mod_##name##_end);
+#define ADD_TOOL(symbol, name) add(#name, g_mod_##symbol##_start, g_mod_##symbol##_end);
     KRNL_BOOT_TOOLS(ADD_TOOL)
 #undef ADD_TOOL
 #define ADD_SYSINFO(name) add(#name, g_mod_sysinfo_start, g_mod_sysinfo_end);
     KRNL_SYSINFO_TOOLS(ADD_SYSINFO)
 #undef ADD_SYSINFO
+#ifndef KRNL_FULL_BOOT_TOOLS
     add("free", g_mod_sysinfo_start, g_mod_sysinfo_end);
+#endif
     add("su", g_mod_login_start, g_mod_login_end);
     add("passwd", g_mod_login_start, g_mod_login_end);
     add("halt", g_mod_poweroff_start, g_mod_poweroff_end);
@@ -289,9 +291,8 @@ inline constexpr size_t kBootModules = [] {
     each_boot_module([&](const char*, const uint8_t*, const uint8_t*) { ++n; });
     return n;
 }();
-static_assert(kBootModules <= kMaxBootModules);
-
-inline uint32_t fill_boot_modules(BootModule* mods) {
+template <size_t N> inline uint32_t fill_boot_modules(BootModule (&mods)[N]) {
+    static_assert(kBootModules <= N);
     uint32_t n = 0;
     each_boot_module([&](const char* name, const uint8_t* start, const uint8_t* end) {
         mods[n++] = BootModule{name, start, static_cast<size_t>(end - start)};

@@ -419,7 +419,7 @@ struct AspaceRec {
 hal::AspaceRegistry<AspaceRec> g_aspaces; // no TLB tags: IDs are bounded only by memory
 
 hal::MemMap g_mem{kPhysMapSize, kPhysMapBase};
-hal::BootModule g_boot_modules[hal::kMaxBootModules];
+hal::BootModule g_boot_modules[hal::kBootModules];
 
 bool irq_enable(hal::IrqId irq) {
     if (irq >= hal::x86::g_msi_first_irq) {

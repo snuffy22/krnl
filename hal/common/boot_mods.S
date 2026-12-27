@@ -58,14 +58,14 @@ g_mod_iwlwifi_licence_end:
 #ifdef KRNL_BOOT_TOOLS
 #define TOOL_FILE(file) #file
 #ifdef __hppa__
-#define EMBED_TOOL(name) .balign 16 ! .global g_mod_##name##_start ! .global g_mod_##name##_end ! \
-    g_mod_##name##_start: ! .incbin TOOL_FILE(ext2_##name.elf) ! g_mod_##name##_end: !
+#define EMBED_TOOL(symbol, name) .balign 16 ! .global g_mod_##symbol##_start ! .global g_mod_##symbol##_end ! \
+    g_mod_##symbol##_start: ! .incbin TOOL_FILE(ext2_##name.elf) ! g_mod_##symbol##_end: !
 #else
-#define EMBED_TOOL(name) .balign 16 ; .global g_mod_##name##_start ; .global g_mod_##name##_end ; \
-    g_mod_##name##_start: ; .incbin TOOL_FILE(ext2_##name.elf) ; g_mod_##name##_end: ;
+#define EMBED_TOOL(symbol, name) .balign 16 ; .global g_mod_##symbol##_start ; .global g_mod_##symbol##_end ; \
+    g_mod_##symbol##_start: ; .incbin TOOL_FILE(ext2_##name.elf) ; g_mod_##symbol##_end: ;
 #endif
 KRNL_BOOT_TOOLS(EMBED_TOOL)
-EMBED_TOOL(sysinfo)
+EMBED_TOOL(sysinfo, sysinfo)
 #undef EMBED_TOOL
 #undef TOOL_FILE
 #endif
@@ -118,7 +118,11 @@ g_mod_usb_srv_end:
 .global g_mod_wc_start
 .global g_mod_wc_end
 g_mod_wc_start:
+#ifdef KRNL_FULL_BOOT_TOOLS
+    .incbin "ext2_wc.elf"
+#else
     .incbin "wc.elf"
+#endif
 g_mod_wc_end:
 
 .balign 16
@@ -148,21 +152,33 @@ g_mod_stat_end:
 .global g_mod_grep_start
 .global g_mod_grep_end
 g_mod_grep_start:
+#ifdef KRNL_FULL_BOOT_TOOLS
+    .incbin "ext2_grep.elf"
+#else
     .incbin "grep.elf"
+#endif
 g_mod_grep_end:
 
 .balign 16
 .global g_mod_head_start
 .global g_mod_head_end
 g_mod_head_start:
+#ifdef KRNL_FULL_BOOT_TOOLS
+    .incbin "ext2_head.elf"
+#else
     .incbin "head.elf"
+#endif
 g_mod_head_end:
 
 .balign 16
 .global g_mod_hexdump_start
 .global g_mod_hexdump_end
 g_mod_hexdump_start:
+#ifdef KRNL_FULL_BOOT_TOOLS
+    .incbin "ext2_hexdump.elf"
+#else
     .incbin "hexdump.elf"
+#endif
 g_mod_hexdump_end:
 
 .balign 16
@@ -208,7 +224,11 @@ g_mod_syslogd_end:
 .global g_mod_nc_start
 .global g_mod_nc_end
 g_mod_nc_start:
+#ifdef KRNL_FULL_BOOT_TOOLS
+    .incbin "ext2_nc.elf"
+#else
     .incbin "nc.elf"
+#endif
 g_mod_nc_end:
 
 .balign 16

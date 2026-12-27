@@ -11,6 +11,8 @@ CMDLINE ?= root=/dev/blk0p2
 
 INTERACTIVE ?= 0
 GUI ?= 0
+# Put the disk tools in /boot for interactive 32-bit x86 netboot.
+FULL_BOOT_TOOLS ?= 0
 
 # Terminate the headless wire TCP test in QEMU without requiring a host web server.
 QEMU_USER_NET := user,id=net0
@@ -778,19 +780,7 @@ EXT2_DRV_ELFS += $(BCM_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(BCM_DRVS:%=$(USER_DIR)/%.elf)
 endif
 
-# Keep the disk and boot versions of each command identical.
 SYSINFO_TOOLS := mounts svc lsdrv ticks id whoami
-ifneq ($(INTERACTIVE)$(GUI),00)
-ifneq ($(RIVR_TARGET),)
-BOOT_TOOLS := ps top uptime dmesg reboot poweroff login
-ifneq ($(filter x86 x86_64,$(ARCH)),)
-BOOT_TOOLS += intelwm
-endif
-USER_ELFS += $(BOOT_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/ext2_sysinfo.elf
-BOOT_TOOL_FLAGS := '-DKRNL_BOOT_TOOLS(X)=$(foreach cmd,$(BOOT_TOOLS),X($(cmd)))' \
-                   '-DKRNL_SYSINFO_TOOLS(X)=$(foreach cmd,$(SYSINFO_TOOLS),X($(cmd)))'
-endif
-endif
 
 RIVR_TOOLS := \
 	awk base64 basename bc cal cat chmod cksum clear cmp column comm cp cpio cut date dd \
@@ -843,6 +833,19 @@ EXT2_CXX_TOOLS += trace perf midplay
 EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
 ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_stat.elf
+BOOT_TOOLS := ps top uptime dmesg reboot poweroff login
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+BOOT_TOOLS += intelwm
+endif
+ifeq ($(ARCH):$(FULL_BOOT_TOOLS),x86:1)
+# These names already have dedicated boot modules or login/sysinfo aliases.
+BOOT_TOOLS := $(sort $(BOOT_TOOLS) $(filter-out $(SYSINFO_TOOLS) cat grep head hexdump httpd ls nc passwd sh stat su tail wc,$(EXT2_TOOLS)))
+USER_ELFS += $(addprefix $(USER_DIR)/ext2_,$(addsuffix .elf,grep head hexdump nc wc))
+BOOT_TOOL_FLAGS += -DKRNL_FULL_BOOT_TOOLS=1
+endif
+USER_ELFS += $(BOOT_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/ext2_sysinfo.elf
+BOOT_TOOL_FLAGS += '-DKRNL_BOOT_TOOLS(X)=$(foreach cmd,$(BOOT_TOOLS),X($(subst -,_,$(subst .,_,$(cmd))),$(cmd)))' \
+                   '-DKRNL_SYSINFO_TOOLS(X)=$(foreach cmd,$(SYSINFO_TOOLS),X($(cmd)))'
 endif
 
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(if $(filter 1,$(TEST_IMAGE)),$(USER_DIR)/hello_rivr.elf)
@@ -2012,8 +2015,8 @@ run-pxe: pxe-stage
 		-device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 $(USER_DIR)/.interactive_mode: FORCE
 	@mkdir -p $(dir $@)
-	@prev=$$(cat $@ 2>/dev/null || true); \
-	if [ "$$prev" != "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" ]; then echo "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" > $@; fi
+	@mode='$(INTERACTIVE):$(GUI):$(RIVR_SHELL):$(BOOT_TOOLS)'; \
+	if [ "$$(cat $@ 2>/dev/null)" != "$$mode" ]; then printf '%s\n' "$$mode" > $@; fi
 
 .PHONY: test-disk
 test-disk:
