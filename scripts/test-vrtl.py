@@ -116,6 +116,9 @@ def test_dos(console, _peer):
         console.run(f"vrtl {name}.COM")
         if step := console.status():
             raise RuntimeError(f"Step {step} of {name} failed")
+    console.run("vrtl --software SMCTEST.COM")
+    if console.status():
+        raise RuntimeError("Self-modifying shift failed under the software JIT")
     check_terminal(console)
     console.run("vrtl --disk DISK.IMG DISKTEST.COM")
     if step := console.status():
@@ -482,6 +485,7 @@ def test(options, directory):
         for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest", "disktest"):
             subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
         subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/MOUSETST.COM", "tests/vrtl/mousetest.asm"], check=True)
+        subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/SMCTEST.COM", "tests/vrtl/smctest.asm"], check=True)
     kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
     tests = [test_interface, test_dos] if pc else [test_interface]
     if arch == "x86_64" and not options.bochs and options.only in (None, "xsave"):

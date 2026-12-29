@@ -15,6 +15,7 @@ namespace vrtl {
 
 class Interpreter;
 struct Region;
+struct JitInsn;
 
 // The last operation that set flags: they are computed from its operands when something reads them.
 enum class FlagOp : uint8_t { kNone, kAdd, kSub, kLogic, kInc, kDec, kShl, kShr, kSar, kShld, kShrd, kProduct };
@@ -184,7 +185,7 @@ struct JitCalls {
     static uintptr_t load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes);
     static void store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes, uintptr_t v);
     static uintptr_t condition(JitState* s, uintptr_t cc);
-    static uintptr_t step(JitState* s, const void* insn); // 0: the code has to return
+    static uintptr_t step(JitState* s, const JitInsn* insn); // 0: the code has to return
     static uintptr_t rep_string(JitState* s, const void* insn);
     static uintptr_t sys_flow(JitState* s, const void* insn);
     static uintptr_t invlpg(JitState* s, uintptr_t seg, uintptr_t off);

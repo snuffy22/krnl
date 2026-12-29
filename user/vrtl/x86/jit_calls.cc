@@ -133,9 +133,25 @@ uintptr_t JitCalls::condition(JitState* s, uintptr_t cc) {
     return Alu{s->g.rflags, 4}.condition(static_cast<uint32_t>(cc));
 }
 
-uintptr_t JitCalls::step(JitState* s, const void* insn) {
+uintptr_t JitCalls::step(JitState* s, const JitInsn* n) {
     Interpreter& i = *s->interpreter;
-    const Insn& in = *static_cast<const Insn*>(insn);
+    Insn current;
+    if (n->patched) {
+        // Direct fields are not tracked for invalidation. Read them at execution
+        // time just as the generated loads do for instructions lowered inline.
+        current = n->in;
+        const Region& r = *s->region;
+        auto refresh = [&](uint64_t va, uint8_t bytes, int64_t& value) {
+            if (!bytes || !Jit::direct_field(r.shape, va, r.direct_end, r.high_end)) return;
+            uint64_t raw = 0;
+            memcpy(&raw, s->direct_ram + va, bytes);
+            value = extend(raw, bytes);
+        };
+        const uint64_t imm = r.base + n->rip + current.len - current.imm_bytes;
+        refresh(imm - current.disp_bytes, current.disp_bytes, current.disp);
+        refresh(imm, current.imm_bytes, current.imm);
+    }
+    const Insn& in = n->patched ? current : n->in;
     const uint64_t next = s->g.rip + in.len;
     s->settle();
     i._region_changed = false;

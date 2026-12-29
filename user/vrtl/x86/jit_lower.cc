@@ -437,7 +437,7 @@ void Lowering::step(const JitInsn& n) {
     sync_state();
     keep_region();
     keep(rip_bytes(), kRegs + offsetof(abi::x86::VmRegs, rip), rip_const(n.rip));
-    const Value ok = _b.call(helper(Helper::kStep), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+    const Value ok = _b.call(helper(Helper::kStep), {_state, _b.word(reinterpret_cast<intptr_t>(&n))}, true);
     Block *const next = _b.block(), *const leave = _b.block();
     _b.br(ok, next, leave, RirBuilder::kAlways);
     _b.bb = leave;
