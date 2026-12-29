@@ -53,7 +53,16 @@ struct Test {
     }
     uint8_t peek(uint32_t at) { return machine->device(at) ? static_cast<uint8_t>(machine->device_load(at, 1)) : vm.get<uint8_t>(at); }
     void draw() { machine->vga().render(vm, 0, p); }
-    uint32_t shown(uint32_t x, uint32_t y) const { return x < p.width && y < p.height ? p.pixels[size_t{y} * p.width + x] : 0xFF000000; }
+    uint32_t shown(uint32_t x, uint32_t y) const {
+        if (x >= p.width || y >= p.height) return 0xFF000000;
+        const size_t i = size_t{y} * p.width + x;
+        if (!p.is16()) return p.pixels[i];
+        const uint32_t v = p.pixels16[i];
+        const bool rgb565 = p.format == abi::Fmt2d::kRgb565;
+        const uint32_t r = (v >> (rgb565 ? 11 : 10)) & 31u, b = v & 31u;
+        const uint32_t green_mask = rgb565 ? 63u : 31u, g = (v >> 5) & green_mask;
+        return (r * 255 / 31 << 16) | (g * 255 / green_mask << 8) | (b * 255 / 31);
+    }
 
     [[gnu::format(printf, 3, 4)]] bool check(bool ok, const char* format, ...) {
         ++checks;
@@ -245,12 +254,17 @@ void Test::vbe_modes() {
     check(static_cast<uint16_t>(int10(0x4F00).rax) == kVbeOk, "VBE information");
     info = vm.get<VbeInfo>(kBuffer);
     check(!memcmp(info.signature, "VESA", 4) && info.version == 0x200 && info.memory == 128, "VBE information: %u blocks", info.memory);
+    bool found_320x240x15 = false;
     uint32_t count = 0;
     for (uint32_t at = linear(info.modes[1], info.modes[0]);; at += 2, ++count) {
         const uint32_t number = vm.get<uint16_t>(at);
         if (number == 0xFFFF) break;
         if (!check(static_cast<uint16_t>(int10(0x4F01, 0, number).rax) == kVbeOk, "VBE mode %Xh: information", number)) continue;
         const VbeModeInfo m = vm.get<VbeModeInfo>(kBuffer);
+        if (m.width == 320 && m.height == 240 && m.bits == 15) {
+            found_320x240x15 = true;
+            check(m.pitch == 640 && m.red.bits == 5 && m.green.bits == 5 && m.blue.bits == 5, "VBE mode %Xh: RGB555 layout", number);
+        }
         const bool linear = m.attributes & kVbeLinear, text_mode = !(m.attributes & kVbeGraphics);
         check(static_cast<uint16_t>(int10(0x4F02, number | (linear ? kVbeModeLinear : 0u)).rax) == kVbeOk && static_cast<uint16_t>(int10(0x4F03).rbx) == (number | (linear ? kVbeModeLinear : 0u)), "VBE mode %Xh: not set", number);
         draw();
@@ -262,7 +276,7 @@ void Test::vbe_modes() {
             pixels(number, w, h, 1u << m.bits);
         } else {
             // Red, green and blue at the last pixel: by the bank, and the linear address has the same.
-            const uint32_t bytes = m.bits / 8u, at = m.pitch * (h - 1u) + (w - 1u) * bytes;
+            const uint32_t bytes = (m.bits + 7u) / 8u, at = m.pitch * (h - 1u) + (w - 1u) * bytes;
             for (const VbeModeInfo::Field& f : {m.red, m.green, m.blue}) {
                 const uint32_t v = ((1u << f.bits) - 1u) << f.at, want = 0xFF0000u >> (&f - &m.red) * 8u;
                 (void)want;
@@ -280,7 +294,8 @@ void Test::vbe_modes() {
         int10(0x0200, 0, 0, 0x0102), text("Hello, VBE", 15);
         save("vbe" + std::to_string(number));
     }
-    check(count == 45, "%u VBE modes", count);
+    check(found_320x240x15, "missing 320x240 15-bit VBE mode");
+    check(count == 46, "%u VBE modes", count);
     check(static_cast<uint16_t>(int10(0x4F02, 0x1FE).rax) != kVbeOk, "a missing VBE mode is set");
     int10(3);
 }

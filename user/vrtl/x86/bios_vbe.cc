@@ -67,7 +67,7 @@ bool Bios::vbe_mode_info(uint32_t number, uint32_t at) {
     i.pitch = static_cast<uint16_t>(text ? m->width * 2u : planes ? m->width / 8u : m->width * m->bytes());
     i.width = m->width, i.height = m->height;
     i.cell_width = 8, i.cell_height = text && m->height == 25 ? 16 : !text && m->height >= 400 ? 16 : 8;
-    i.planes = text || planes ? 4 : 1, i.bits = text ? 4 : m->bits == 15 ? 16 : m->bits;
+    i.planes = text || planes ? 4 : 1, i.bits = text ? 4 : m->bits;
     i.banks = i.one = 1;
     i.model = text ? kVbeModelText : planes ? kVbeModelPlanes : m->bits == 8 ? kVbeModelPacked : kVbeModelDirect;
     if (m->linear() && fits) i.pages = static_cast<uint8_t>(std::min(vbe.bytes() / (uint32_t{i.pitch} * m->height) - 1u, 255u));
