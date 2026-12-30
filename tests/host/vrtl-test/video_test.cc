@@ -275,8 +275,13 @@ void Test::vbe_modes() {
         } else if (m.bits <= 8) {
             pixels(number, w, h, 1u << m.bits);
         } else {
+            if (number >= 0x10D && number <= 0x11A && (number - 0x10D) % 3 != 2) {
+                const bool rgb555 = (number - 0x10D) % 3 == 0;
+                check(m.bits == (rgb555 ? 15 : 16) && m.pitch == w * 2, "VBE mode %Xh: %u bpp, pitch %u", number, m.bits, m.pitch);
+                check(m.red.bits == 5 && m.green.bits == (rgb555 ? 5 : 6) && m.blue.bits == 5 && m.rest.bits == (rgb555 ? 1 : 0), "VBE mode %Xh: color masks", number);
+            }
             // Red, green and blue at the last pixel: by the bank, and the linear address has the same.
-            const uint32_t bytes = m.bits / 8u, at = m.pitch * (h - 1u) + (w - 1u) * bytes;
+            const uint32_t bytes = (m.bits + 7u) / 8u, at = m.pitch * (h - 1u) + (w - 1u) * bytes;
             for (const VbeModeInfo::Field& f : {m.red, m.green, m.blue}) {
                 const uint32_t v = ((1u << f.bits) - 1u) << f.at, want = 0xFF0000u >> (&f - &m.red) * 8u;
                 (void)want;
