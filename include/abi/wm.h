@@ -27,6 +27,8 @@ constexpr uint32_t kWmFlagMaximized   = 1u << 3; // Window is currently maximize
 constexpr uint32_t kWmFlagFullscreen  = 1u << 4; // Borderless fullscreen (eligible for zero-copy direct scanout)
 constexpr uint32_t kWmFlagScale       = 1u << 5; // Scale attached buffer to window content rect via gpu-srv kComposite
 
+constexpr uint32_t kWmFlagCaptureMouse = 1u << 6; // Click to capture relative motion, Right Ctrl releases
+
 struct WmReq {
     uint32_t op;
     uint32_t win_id;
@@ -48,6 +50,8 @@ enum class WmEvType : uint16_t {
     kPointerBtn  = 3, // a=button(0=L,1=R,2=M), b=value(1=down/0=up), c=local_x, d=local_y
     kFocus       = 4, // a=1(gained)/0(lost)
     kClose       = 5, // user clicked titlebar close button
+    kPointerDelta = 7, // a=dx, b=dy during capture
+    kCapture      = 8, // a=1(captured)/0(released)
     kResize      = 6, // a=new_width, b=new_height (window maximized, restored, or drag-resized)
 };
 

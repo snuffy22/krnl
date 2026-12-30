@@ -19,6 +19,20 @@ void VgaScreen::keys(Machine& machine) {
         Mouse* const mouse = machine.firmware()->mouse();
         const bool moved = e.type == static_cast<uint16_t>(abi::WmEvType::kPointerMove), button = e.type == static_cast<uint16_t>(abi::WmEvType::kPointerBtn);
         if (button && e.a >= 0 && e.a < static_cast<int32_t>(Mouse::kButtons)) _buttons = e.b ? _buttons | 1u << e.a : _buttons & ~(1u << e.a);
+        if (e.type == static_cast<uint16_t>(abi::WmEvType::kCapture)) {
+            _captured = e.a != 0;
+            if (mouse && _buttons) mouse->moved(machine, 0, 0, _picture.width, _picture.height, 0, true);
+            _buttons = 0;
+            return;
+        }
+        if (mouse && e.type == static_cast<uint16_t>(abi::WmEvType::kPointerDelta)) {
+            const auto scale = [this](int32_t delta) {
+                const int64_t v = static_cast<int64_t>(delta) * _mouse_scale;
+                return static_cast<int32_t>(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+            };
+            return mouse->moved(machine, scale(e.a), scale(e.b), _picture.width, _picture.height, _buttons, true);
+        }
+        if (mouse && _captured && button) return mouse->moved(machine, 0, 0, _picture.width, _picture.height, _buttons, true);
         // The window has the picture with each pixel sx by sy large.
         if (mouse && (moved || button) && _picture.sx && _picture.sy)
             mouse->moved(machine, (moved ? e.a : e.c) / static_cast<int32_t>(_picture.sx), (moved ? e.b : e.d) / static_cast<int32_t>(_picture.sy), _picture.width, _picture.height, _buttons);

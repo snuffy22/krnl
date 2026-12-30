@@ -61,6 +61,7 @@ int32_t Window::request(abi::WmOp op, int32_t pass_fd) {
     q.width = _width, q.height = _height, q.flags = abi::kWmFlagOpaque | (_gpu_scale ? abi::kWmFlagScale : 0u);
     for (size_t i = 0; i + 1u < sizeof(q.title) && _title[i]; ++i) q.title[i] = _title[i];
     abi::Sqe s = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(_session), reinterpret_cast<uintptr_t>(&q), sizeof(q), 0, 1);
+    if (_capture_mouse) q.flags |= abi::kWmFlagCaptureMouse | abi::kWmFlagScale;
     s.flags = abi::kSqeFlagWaitReply;
     if (pass_fd >= 0) s.flags |= abi::kSqeFlagPassFd, s.aux[2] = static_cast<uint32_t>(pass_fd);
     int32_t r;
@@ -81,7 +82,10 @@ void Window::connect() {
 
 bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h, abi::Fmt2d fmt) {
     auto close_fd = [this](int32_t fd) { usr::ring_call(_present_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1)); };
-    close_drm();
+    // Keep focus and mouse capture when DOS switches between menu and game modes.
+    const bool reuse = _capture_mouse && _window && _session >= 0;
+    if (reuse) _drm.destroy(_surface);
+    else close_drm();
     connect();
     _width = width, _height = height;
     _req_fmt = sanitize_fmt(fmt);
@@ -126,7 +130,9 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
         if (ok) __atomic_store_n(&_bare_console, true, __ATOMIC_RELEASE);
         return ok;
     }
-    const int32_t id = request(abi::WmOp::kCreateWindow), buffer = _drm.export_bo(_surface);
+    if (reuse && request(abi::WmOp::kResizeWindow) < 0) return false;
+    const int32_t id = reuse ? static_cast<int32_t>(_window) : request(abi::WmOp::kCreateWindow);
+    const int32_t buffer = _drm.export_bo(_surface);
     if (id > 0) _window = static_cast<uint32_t>(id);
     const bool ok = id > 0 && buffer >= 0 && request(abi::WmOp::kAttachBuffer, buffer) == 0;
     if (buffer >= 0) close_fd(buffer);

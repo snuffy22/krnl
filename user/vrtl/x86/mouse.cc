@@ -63,17 +63,27 @@ void Mouse::clamp() {
     _s.y = _s.y < _s.min_y ? _s.min_y : _s.y > _s.max_y ? _s.max_y : _s.y;
 }
 
-void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width, uint32_t picture_height, uint32_t buttons) {
+void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width, uint32_t picture_height, uint32_t buttons, bool relative) {
     uint32_t width = 0, height = 0, cell = 0;
     size(machine, width, height, cell);
     if (!picture_width || !picture_height) return;
     const uint32_t range_x = _s.max_x >= static_cast<int32_t>(width) ? static_cast<uint32_t>(_s.max_x) + 1u : width;
     const uint32_t range_y = _s.max_y >= static_cast<int32_t>(height) ? static_cast<uint32_t>(_s.max_y) + 1u : height;
     const int16_t old_x = _s.x, old_y = _s.y;
-    const int32_t nx = x * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width);
-    const int32_t ny = y * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height);
+    const int32_t nx = relative ? x : x * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width);
+    const int32_t ny = relative ? y : y * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height);
     int32_t raw_dx = nx - old_x, raw_dy = ny - old_y;
-    if (_warped && _last_host_x >= 0) {
+    if (relative) {
+        // Clamp the pointer but keep reporting motion beyond the edges.
+        raw_dx = x;
+        raw_dy = y;
+        const auto advance = [](int16_t pos, int32_t delta, int16_t lo, int16_t hi) {
+            const int64_t next = static_cast<int64_t>(pos) + delta;
+            return next < lo ? lo : next > hi ? hi : static_cast<int16_t>(next);
+        };
+        _s.x = advance(old_x, x, _s.min_x, _s.max_x);
+        _s.y = advance(old_y, y, _s.min_y, _s.max_y);
+    } else if (_warped && _last_host_x >= 0) {
         // Relative mouse capture for FPS games that warp cursor back to center (INT 33h AX=04h).
         raw_dx = (x - _last_host_x) * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width);
         raw_dy = (y - _last_host_y) * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height);
@@ -83,7 +93,7 @@ void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width
         _s.x = static_cast<int16_t>(nx);
         _s.y = static_cast<int16_t>(ny);
     }
-    _last_host_x = x, _last_host_y = y;
+    _last_host_x = relative ? -1 : x, _last_host_y = relative ? -1 : y;
     clamp();
     if (_s.exclude_on && _s.x >= _s.ex_x1 && _s.x <= _s.ex_x2 && _s.y >= _s.ex_y1 && _s.y <= _s.ex_y2) {
         _s.exclude_on = false;

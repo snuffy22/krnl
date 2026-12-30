@@ -79,6 +79,8 @@ int usage(FILE* to) {
           "                                  crt|trinitron|slotmask|lcd|cas|bicubic|mono|amber|green|FILE.glsl|FILE.comp|\n"
           "                                  FILE.spv (optional +compute/+fragment and :p0,p1,p2,p3)\n"
           "      --no-gameport               leave DOS joystick port disconnected\n"
+          "      --mouse-scale N             multiply captured DOS mouse motion by 1 to 16 (default 1)\n"
+          "      --capture-mouse             click in a DOS window to capture the mouse, Right Ctrl releases it\n"
           "      --ems MIB                   expanded memory (8), 0: none\n"
           "      --dpmi auto|on|off          DPMI 1.0 host (auto)\n"
           "  -D, --drive LETTER=DIR[,ro]     map an extra DOS drive letter\n"
@@ -92,6 +94,8 @@ int usage(FILE* to) {
 
 constexpr option kOptions[] = {
     {"no-gameport", no_argument, nullptr, 0},
+    {"mouse-scale", required_argument, nullptr, 0},
+    {"capture-mouse", no_argument, nullptr, 0},
     {"memory", required_argument, nullptr, 'm'}, {"jit", no_argument, nullptr, 0},           {"no-jit", no_argument, nullptr, 0},       {"software", no_argument, nullptr, 0},       {"help", no_argument, nullptr, 'h'},
     {"kernel", required_argument, nullptr, 'k'}, {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},   {"9p", required_argument, nullptr, 0},     {"net", required_argument, nullptr, 0},
@@ -284,7 +288,8 @@ extern "C" int main(int argc, char** argv) {
     GuestSpec spec;
     bool gameport = true;
     bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false, boot_mbr = false;
-    unsigned long mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0, tsc_max_mhz = 0;
+    unsigned long mouse_scale = 1, mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0, tsc_max_mhz = 0;
+    bool capture_mouse = false;
     int dpmi_mode = 0;
     std::vector<const char*> drives, cdroms, floppies;
     constexpr unsigned long kMinMib = 2;
@@ -306,6 +311,7 @@ extern "C" int main(int argc, char** argv) {
         else if (is("save-state")) save_state = value;
         else if (is("floppy")) floppies.push_back(value);
         else if (is("boot")) boot_mbr = true;
+        else if (is("capture-mouse")) capture_mouse = true;
         else if (is("software")) software = true;
         else if (is("drive")) drives.push_back(value);
         else if (is("cdrom")) cdroms.push_back(value);
@@ -323,6 +329,7 @@ extern "C" int main(int argc, char** argv) {
         else if (is("filter")) filter_arg = value;
         else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) custom_mib = true;
         else if ((is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems)) ||
+                 (is("mouse-scale") && parse_number(name, value, 1, 16, mouse_scale)) ||
                  (is("cycles") && parse_number(name, value, 0, 10'000'000, cycles)) || (is("mhz") && parse_number(name, value, 0, 1000, mhz))) continue;
         else return bad_option(name, value), 2;
     }
@@ -495,7 +502,7 @@ extern "C" int main(int argc, char** argv) {
         const bool auto_mode = window && !window_text && !term;
         const bool auto_gpu = auto_mode && Window::possible(vm.ring());
         const char* title = boot_mbr ? "vrtl PC" : argv[optind];
-        VgaScreen graphics(vm.ring(), title, window_text, auto_gpu);
+        VgaScreen graphics(vm.ring(), title, window_text, auto_gpu, capture_mouse, static_cast<int32_t>(mouse_scale));
         TermScreen text(console, auto_mode && !auto_gpu);
         Screens screen((term || (auto_mode && !auto_gpu)) ? &text : nullptr, &graphics);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);

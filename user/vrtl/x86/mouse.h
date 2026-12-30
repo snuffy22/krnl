@@ -23,7 +23,7 @@ public:
     void save_state(uint32_t linear_at) const;
     void restore_state(uint32_t linear_at);
     // From the screen: where the pointer is in a picture of that size, and the buttons that are down
-    void moved(Machine& machine, int32_t x, int32_t y, uint32_t width, uint32_t height, uint32_t buttons);
+    void moved(Machine& machine, int32_t x, int32_t y, uint32_t width, uint32_t height, uint32_t buttons, bool relative = false);
     // Where to draw the pointer in such a picture; false: it is hidden
     bool pointer(Machine& machine, uint32_t width, uint32_t height, int32_t& x, int32_t& y) const;
     bool custom_cursor(int16_t& hot_x, int16_t& hot_y, uint16_t (&screen_mask)[16], uint16_t (&cursor_mask)[16]) const;

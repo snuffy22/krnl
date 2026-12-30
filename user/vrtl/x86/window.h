@@ -20,7 +20,7 @@ namespace vrtl {
 
 class Window {
 public:
-    Window(abi::IoRing& ring, const char* title) : _drm(_present_ring), _event_ring(ring), _page(ring), _filter_spec(default_filter()) {
+    Window(abi::IoRing& ring, const char* title, bool capture_mouse = false) : _drm(_present_ring), _event_ring(ring), _page(ring), _capture_mouse(capture_mouse), _filter_spec(default_filter()) {
         if (title) {
             size_t i = 0;
             for (; i + 1u < sizeof(_title) && title[i]; ++i) _title[i] = title[i];
@@ -217,6 +217,7 @@ private:
     usr::Drm2d _drm;
     abi::IoRing& _event_ring;
     usr::SharedPage _page; // for events
+    const bool _capture_mouse;
     char _title[64]{};
     Mutex _mutex{}, _session_mutex{};
     Event _wake{};

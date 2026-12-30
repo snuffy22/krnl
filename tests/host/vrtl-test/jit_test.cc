@@ -1908,6 +1908,21 @@ bool test_retro_hw_rtc_pit_mouse_xms() {
         mouse.call(machine, g); // show again per INT 33h AX=10h semantics
         mouse.moved(machine, 10, 10, 640, 200, 0);
         if (!mouse.pointer(machine, 640, 200, px, py)) return false; // visible again
+        // Captured motion must continue after the guest cursor reaches an edge.
+        mouse.moved(machine, 2000, 2000, 640, 200, 0, true);
+        g.rax = 0x000B;
+        mouse.call(machine, g); // clear accumulated motion
+        mouse.moved(machine, 11, 7, 640, 200, 1, true);
+        g.rax = 0x000B;
+        mouse.call(machine, g);
+        if (uint16_t(g.rcx) != 11 || uint16_t(g.rdx) != 14) return false;
+        g.rax = 0x0003;
+        mouse.call(machine, g);
+        if (uint16_t(g.rbx) != 1) return false;
+        mouse.moved(machine, 0, 0, 640, 200, 0, true);
+        g.rax = 0x0003;
+        mouse.call(machine, g);
+        if (uint16_t(g.rbx) != 0) return false;
 
         // XMS UMBs: allocate 0x0400 paragraphs (16 KiB), resize to 0x0800 (32 KiB), free, re-alloc full 0x1000 (64 KiB)
         HighMemory hm(vm);
