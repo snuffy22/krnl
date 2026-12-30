@@ -1209,7 +1209,12 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     // Set initial 32-bit x86 protected-mode CPU state with FS -> TEB
     abi::x86::VmRegs r{};
     r.rip = main_mod->entry_va;
-    r.rsp = kStackTopVa;
+    // Supply a terminal caller for programs that walk EBP until they
+    // see a system return address. Page zero is mapped in the guest.
+    r.rsp = kStackTopVa - 16u;
+    r.rbp = r.rsp;
+    wr32(kStackTopVa - 16u, 0u);
+    wr32(kStackTopVa - 12u, 0xFFFFFFFFu);
     if (_hw_vmx_svm) {
         // Populate 32-bit GDT at kGdtVa and 4 MiB PSE identity Page Directory at kPdVa
         auto* gdt = reinterpret_cast<uint64_t*>(_base + kGdtVa);

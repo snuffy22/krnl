@@ -5,6 +5,7 @@
 #include "win.h"
 
 #include "libc/stdio.h"
+#include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/time.h"
 
@@ -1646,7 +1647,11 @@ uint32_t Win::dx_dd_set_display_mode(Machine&, abi::x86::VmRegs& regs) {
     if (_main_hwnd && w == _dd_width && h == _dd_height) {
         _cursor_x = w / 2;
         _cursor_y = h / 2;
-        _host_x = _host_y = -1;
+        // Buffered DirectInput games can start their pointer at screen centre.
+        const char* absolute = ::getenv("VRTL_WIN_ABSOLUTE_MOUSE");
+        const bool centred = absolute && absolute[0] == '1';
+        _host_x = centred ? _cursor_x : -1;
+        _host_y = centred ? _cursor_y : -1;
         _cursor_warped = false;
         const uint32_t pos = ((h / 2) << 16) | (w / 2);
         push_msg({_main_hwnd, 0x0200u /* WM_MOUSEMOVE */, 0, pos, tick_ms(), _cursor_x, _cursor_y, 0});

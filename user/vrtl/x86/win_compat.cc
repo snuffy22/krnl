@@ -1601,6 +1601,24 @@ uint32_t Win::k32_get_private_profile_int_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_get_private_profile_str_a(Machine&, abi::x86::VmRegs& regs) {
+    // A null section enumerates sections, a null key enumerates keys.
+    if (!arg(regs, 0) || !arg(regs, 1)) {
+        const uint32_t cap = arg(regs, 4);
+        uint8_t* dst = gptr(arg(regs, 3), cap);
+        if (!arg(regs, 3) || !cap || !dst) return 0;
+        dst[0] = 0;
+        if (cap == 1) return 0;
+        auto names = profile_value(arg(regs, 0), arg(regs, 1), arg(regs, 5), {});
+        if (names.size() >= cap) {
+            memcpy(dst, names.data(), cap - 2u);
+            dst[cap - 2u] = dst[cap - 1u] = 0;
+            return cap - 2u;
+        }
+        memcpy(dst, names.data(), names.size());
+        dst[names.size()] = 0;
+        if (names.empty()) dst[1] = 0;
+        return static_cast<uint32_t>(names.size());
+    }
     const auto value = profile_value(arg(regs, 0), arg(regs, 1), arg(regs, 5), read_cstr(arg(regs, 2)));
     return write_cstr(arg(regs, 3), arg(regs, 4), value);
 }
@@ -1609,7 +1627,7 @@ std::string Win::profile_value(uint32_t section, uint32_t name, uint32_t file, s
     const auto app = to_lower(read_cstr(section));
     const auto key = to_lower(read_cstr(name));
     const auto fname = read_cstr(file);
-    if (!fname.empty() && !app.empty() && !key.empty()) {
+    if (!fname.empty() && (!section || !app.empty()) && (!name || !key.empty())) {
         int fd = win_open(fname, O_RDONLY, 0, false);
         if (fd >= 0) {
             std::string content;
@@ -1633,14 +1651,22 @@ std::string Win::profile_value(uint32_t section, uint32_t name, uint32_t file, s
                 if (line[s0] == '[') {
                     size_t rb = line.find(']', s0 + 1u);
                     if (rb != std::string::npos) {
-                        in_sec = (to_lower(line.substr(s0 + 1u, rb - s0 - 1u)) == app);
+                        const auto label = line.substr(s0 + 1u, rb - s0 - 1u);
+                        if (!section && !label.empty()) {
+                            result += label;
+                            result.push_back(0);
+                        }
+                        in_sec = section && to_lower(label) == app;
                     }
                 } else if (in_sec) {
                     size_t eq = line.find('=', s0);
                     if (eq != std::string::npos) {
                         std::string k = line.substr(s0, eq - s0);
                         while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
-                        if (to_lower(k) == key) {
+                        if (!name && !k.empty()) {
+                            result += k;
+                            result.push_back(0);
+                        } else if (to_lower(k) == key) {
                             size_t v0 = eq + 1u;
                             while (v0 < line.size() && (line[v0] == ' ' || line[v0] == '\t')) ++v0;
                             result = line.substr(v0);
