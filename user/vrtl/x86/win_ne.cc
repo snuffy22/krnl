@@ -203,7 +203,8 @@ bool Win::is_ne16(const char* path) {
 }
 
 uint16_t Win::win16_alloc_seg(uint32_t base, uint32_t limit, bool code) {
-    if (_win16_next_slot >= 127u) return 0;
+    // Win16 uses the full GDT page. Keep the user32 LDT limit.
+    if (_win16_next_slot >= (_hw_user32 ? 127u : 512u)) return 0;
     const uint16_t slot = _win16_next_slot;
     const uint16_t dpl = _hw_user32 ? 0x60u : 0u;
     const uint16_t attrib = static_cast<uint16_t>((code ? hw::kSegCode16 : hw::kSegData16) | dpl);
@@ -593,7 +594,7 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
         r.cr4 = hw::kCr4Pse | hw::kCr4Osfxsr | hw::kCr4Osxmmexcpt;
         r.tr = {0x18u, hw::kSegTss32, 0x0067u, 0};
         r.ldtr = {0, hw::kSegLdt, 0xFFFFu, 0};
-        r.gdtr = {0, 0, 0x03FFu, kGdtVa};
+        r.gdtr = {0, 0, 0x0FFFu, kGdtVa};
     } else if (!_hw_user32) {
         r.cr4 = hw::kCr4Osfxsr | hw::kCr4Osxmmexcpt;
     }
