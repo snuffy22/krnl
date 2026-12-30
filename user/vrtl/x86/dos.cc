@@ -310,6 +310,15 @@ void Dos::int21() {
     case 0x1A:
         _dta[0] = _g->ds.selector, _dta[1] = dx;
         return;
+    case 0x1B: // Get allocation information for the default or specified drive
+    case 0x1C: {
+        const uint8_t dl = ah() == 0x1B ? 0 : static_cast<uint8_t>(dx);
+        const uint8_t d = dl ? static_cast<uint8_t>(dl - 1u) : _cur_drive;
+        if (d >= 26 || !_drives[d].mounted) return set_low(_g->rax, 0xFF);
+        _vm.put(linear(kDosData, kMediaId), static_cast<uint8_t>(d < 2 ? 0xF0 : 0xF8));
+        set_seg(_g->ds, kDosData), set16(_g->rbx, kMediaId);
+        return set_low(_g->rax, 64), set16(_g->rcx, 512), set16(_g->rdx, 0xFFFE); // same geometry as AH=36h
+    }
     case 0x25: {
         const uint16_t to[2] = {dx, _g->ds.selector};
         _vm.put(al() * 4u, to);

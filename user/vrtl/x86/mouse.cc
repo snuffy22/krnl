@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "mouse.h"
+#include "libc/stdlib.h"
 
 #include "bios_data.h"
 #include "dos.h"
@@ -69,6 +70,7 @@ void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width
     if (!picture_width || !picture_height) return;
     const uint32_t range_x = _s.max_x >= static_cast<int32_t>(width) ? static_cast<uint32_t>(_s.max_x) + 1u : width;
     const uint32_t range_y = _s.max_y >= static_cast<int32_t>(height) ? static_cast<uint32_t>(_s.max_y) + 1u : height;
+    const bool first = _last_host_y < 0;
     const int16_t old_x = _s.x, old_y = _s.y;
     const int32_t nx = x * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width);
     const int32_t ny = y * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height);
@@ -89,7 +91,10 @@ void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width
         _s.exclude_on = false;
         if (!_s.hidden) _s.hidden = -1;
     }
-    const int32_t dx = raw_dx * _s.ratio_x / 8, dy = raw_dy * _s.ratio_y / 8;
+    const char* pixel_motion = ::getenv("VRTL_DOS_PIXEL_ORIGIN_Y");
+    const bool pixel = pixel_motion && pixel_motion[0];
+    const int32_t dx = pixel ? raw_dx : raw_dx * _s.ratio_x / 8;
+    const int32_t dy = pixel ? (first ? ny - atoi(pixel_motion) : raw_dy) : raw_dy * _s.ratio_y / 8;
     _s.motion_x = static_cast<int16_t>(_s.motion_x + dx), _s.motion_y = static_cast<int16_t>(_s.motion_y + dy);
     _mickeys_x = static_cast<int16_t>(_mickeys_x + dx), _mickeys_y = static_cast<int16_t>(_mickeys_y + dy);
     uint16_t events = dx || dy ? uint16_t{kMoved} : uint16_t{0};

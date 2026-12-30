@@ -15,7 +15,7 @@ namespace vrtl {
 
 // Segments. Programs begin at 64 KiB, as those packed by EXEPACK do not run below.
 constexpr uint16_t kDosData = 0x0060, kFirstBlock = 0x0100, kProgramArea = 0x0FFF, kMemoryTop = 0xA000;
-constexpr uint32_t kFastKeySlow = 1, kCritErr = 2, kInDos = kCritErr + 1, kCountry = 0x10, kLists = 0x42, kUpper = 0x80, kCollate = 0x110, kNameChars = 0x220, kNoLeadBytes = 0x240, kSft = 0x250; // in kDosData
+constexpr uint32_t kFastKeySlow = 1, kCritErr = 2, kInDos = kCritErr + 1, kMediaId = 4, kCountry = 0x10, kLists = 0x42, kUpper = 0x80, kCollate = 0x110, kNameChars = 0x220, kNoLeadBytes = 0x240, kSft = 0x250; // in kDosData
 constexpr uint32_t kCountryBytes = 34;
 constexpr uint16_t kSystem = 8;                                // the owner of blocks of DOS itself
 
