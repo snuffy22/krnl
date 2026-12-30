@@ -44,7 +44,8 @@ void Bios::vbe_info(uint32_t at) {
     info.version = 0x0200;
     info.oem[0] = static_cast<uint16_t>(kOem), info.oem[1] = kRom;
     info.capabilities = 1; // the DAC can have 8 bits
-    info.modes[0] = static_cast<uint16_t>(kModeList), info.modes[1] = kRom;
+    // Keep the offset small for DOS clients that shift the entire far pointer right by 12 to obtain the segment base.
+    info.modes[0] = kModeList & 15u, info.modes[1] = kRom + (kModeList >> 4);
     info.memory = static_cast<uint16_t>(_machine->vga().vbe().open(_vm) ? _machine->vga().vbe().bytes() / Vbe::kBank : 4u);
     if (second) {
         info.revision = 0x0100;
