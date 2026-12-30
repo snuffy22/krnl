@@ -18,7 +18,12 @@ enum class WmOp : uint32_t {
     kSetTitle      = 7, // win_id, title -> 0
     kResizeWindow  = 8, // win_id, width, height -> 0
     kSetFullscreen = 9, // win_id, flags (0=windowed, 1=fullscreen, 2=toggle) -> 0
+    kSetPointer    = 10, // win_id, flags (kWmPointer*), optional client-space clip rectangle
 };
+
+constexpr uint32_t kWmPointerHidden = 1u;
+constexpr uint32_t kWmPointerClip = 2u;
+constexpr uint16_t kWmPointerDelta = 1u; // kPointerMove pad bit: c,d carry unclipped motion
 
 constexpr uint32_t kWmFlagOpaque      = 1u << 0; // Window content is fully opaque (enables occlusion culling / kBlit2d)
 constexpr uint32_t kWmFlagBorderless  = 1u << 1; // Omit server-side titlebar & border

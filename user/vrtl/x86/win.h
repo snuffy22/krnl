@@ -708,6 +708,10 @@ private:
     uint32_t u32_get_async_key_state(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_cursor_pos(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_cursor_pos(Machine&, abi::x86::VmRegs&);
+    void sync_pointer();
+    void clamp_cursor();
+    uint32_t u32_clip_cursor(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_cursor(Machine&, abi::x86::VmRegs&);
     uint32_t u32_show_cursor(Machine&, abi::x86::VmRegs&);
     uint32_t u32_dde_initialize(Machine&, abi::x86::VmRegs&);
     uint32_t u32_message_box_a(Machine&, abi::x86::VmRegs&);
@@ -1544,6 +1548,10 @@ private:
     uint32_t _createstruct_slot = 0;
     int32_t _cursor_x = 320, _cursor_y = 240;
     int32_t _host_x = -1, _host_y = -1;
+    int32_t _cursor_count = 0;
+    uint32_t _cursor_handle = 1;
+    bool _cursor_clipped = false;
+    int32_t _clip_left = 0, _clip_top = 0, _clip_right = 0, _clip_bottom = 0;
     bool _cursor_warped = false;
     bool _absolute_mouse = false;
     struct MouseRecord { uint32_t offset, value, time; };

@@ -39,6 +39,7 @@ public:
     // Optional [dirty_y0, dirty_y1) or 64-bit dirty_bands skips full-screen _shown diffing when the caller knows changed bands.
     bool show(Picture& p, bool consume = false, uint32_t dirty_y0 = 0, uint32_t dirty_y1 = ~0u, uint64_t dirty_bands = 0ull);
     void hide();
+    void set_pointer(abi::WmReq req);
     bool shown() const { return __atomic_load_n(&_shown_flag, __ATOMIC_ACQUIRE); }
     bool failed() const { return __atomic_load_n(&_failed, __ATOMIC_ACQUIRE); }
     static constexpr uint16_t kEvWheel = 0x8000; // bare GPU console wheel event (a = signed vertical delta)
@@ -48,6 +49,7 @@ public:
             Guard guard(_session_mutex);
             const int32_t session = _wm_session;
             if (!_wm_window || session < 0) return;
+            if (_pointer_dirty) send_pointer();
             abi::WmEvent events[8];
             for (int32_t n = sizeof(events); n == sizeof(events);) {
                 n = _page.read(session, 0, true, sizeof(events));
@@ -233,6 +235,9 @@ private:
     usr::SharedPage _page; // for events
     char _title[64]{};
     Mutex _mutex{}, _session_mutex{};
+    bool _pointer_dirty = false;
+    abi::WmReq _pointer{}; // protected by _session_mutex
+    void send_pointer();
     Event _wake{};
     Thread _thread{};
     Picture _pending{};

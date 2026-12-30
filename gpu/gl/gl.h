@@ -593,6 +593,7 @@ GLboolean   glCreateWindowContext(GLboolean double_buffer, GLsizei width, GLsize
 void        glWindowAlpha(GLboolean alpha);
 void        glWindowBits(GLint color_bpp, GLint depth_bits);
 void        glWindowTitle(const char* title);
+void        glWindowPointer(unsigned int flags, int x, int y, unsigned int width, unsigned int height);
 int         glPollWmEvent(void* ev_out, unsigned int max_bytes);
 // Version, profile (from 3.2 on) and forward compatibility of the next context; its creation fails when the device
 // has less. Contexts without a request are of the highest compatibility version.

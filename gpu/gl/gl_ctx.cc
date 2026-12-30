@@ -464,6 +464,20 @@ static int32_t wm_call(GlContext& g, const abi::WmReq& req, int32_t pass_fd = -1
     return r;
 }
 
+void glWindowPointer(unsigned int flags, int x, int y, unsigned int width, unsigned int height) {
+    GlContext& g = ctx();
+    if (!g.ready || !g.wm_active || g.wm_fd < 0) return;
+    abi::WmReq req{};
+    req.op = static_cast<uint32_t>(abi::WmOp::kSetPointer);
+    req.win_id = g.wm_win_id;
+    req.flags = flags;
+    req.x = x;
+    req.y = y;
+    req.width = width;
+    req.height = height;
+    (void)wm_call(g, req);
+}
+
 static bool wm_attach_slot(GlContext& g, uint32_t slot, uint32_t bo_handle) {
     const int32_t cap_fd = drm_export_bo(bo_handle);
     if (cap_fd < 0) return false;

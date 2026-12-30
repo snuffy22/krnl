@@ -69,6 +69,22 @@ int32_t Window::request(abi::WmOp op, int32_t pass_fd) {
     return r;
 }
 
+void Window::set_pointer(abi::WmReq req) {
+    Guard guard(_session_mutex);
+    _pointer = req;
+    if (_wm_window) send_pointer();
+}
+
+void Window::send_pointer() {
+    auto q = _pointer;
+    q.op = static_cast<uint32_t>(abi::WmOp::kSetPointer);
+    q.win_id = _wm_window;
+    auto s = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(_wm_session),
+                           reinterpret_cast<uintptr_t>(&q), sizeof(q), 0, 1);
+    s.flags = abi::kSqeFlagWaitReply;
+    _pointer_dirty = usr::ring_call(_event_ring, s) == abi::kErrAgain;
+}
+
 void Window::connect() {
     if (_session >= 0) return;
     int32_t sess = -1;
@@ -139,6 +155,7 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
         _wm_session = _session;
         _wm_sx = surf_w && width >= surf_w ? static_cast<int32_t>(width / surf_w) : 1;
         _wm_sy = surf_h && height >= surf_h ? static_cast<int32_t>(height / surf_h) : 1;
+        _pointer_dirty = _pointer.flags != 0;
         __atomic_store_n(&_wm_window, _window, __ATOMIC_RELEASE);
     }
     return ok;

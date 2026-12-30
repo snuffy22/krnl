@@ -525,7 +525,7 @@ void Win::register_compat() {
     u("MapWindowPoints",          4, &Win::u32_map_window_points);
     u("ClientToScreen",           2, &Win::u32_client_to_screen);
     u("ScreenToClient",           2, &Win::u32_screen_to_client);
-    u("ClipCursor",               1, &Win::k32_ret_one);
+    u("ClipCursor",               1, &Win::u32_clip_cursor);
     u("GetClipCursor",            1, &Win::u32_get_clip_cursor);
     u("CreateCursor",             7, &Win::k32_ret_one);
     u("DestroyCursor",            1, &Win::k32_ret_one);
@@ -1694,8 +1694,10 @@ uint32_t Win::k32_get_exit_code_thread(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::u32_get_clip_cursor(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t dst = arg(regs, 0);
     if (!dst || !gptr(dst, 16)) return 0;
-    wr32(dst, 0); wr32(dst + 4, 0);
-    wr32(dst + 8, _dd_width); wr32(dst + 12, _dd_height);
+    wr32(dst, _cursor_clipped ? _clip_left : 0);
+    wr32(dst + 4, _cursor_clipped ? _clip_top : 0);
+    wr32(dst + 8, _cursor_clipped ? _clip_right : _dd_width);
+    wr32(dst + 12, _cursor_clipped ? _clip_bottom : _dd_height);
     return 1;
 }
 

@@ -190,8 +190,9 @@ void Win::pump_window_events() {
             return;
         }
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerMove)) {
-            const int32_t dx = _host_x < 0 ? 0 : e.a - _host_x;
-            const int32_t dy = _host_y < 0 ? 0 : e.b - _host_y;
+            const bool delta = (e.pad & abi::kWmPointerDelta) && !_absolute_mouse;
+            const int32_t dx = delta ? e.c : (_host_x < 0 ? 0 : e.a - _host_x);
+            const int32_t dy = delta ? e.d : (_host_y < 0 ? 0 : e.b - _host_y);
             _host_x = e.a;
             _host_y = e.b;
             if (dx) _mouse_records[_mouse_sequence++ % kMouseQueue] = {0, static_cast<uint32_t>(dx), now_ms};
@@ -205,6 +206,7 @@ void Win::pump_window_events() {
                 _cursor_x = e.a;
                 _cursor_y = e.b;
             }
+            clamp_cursor();
             auto mk_flags = [&]() -> uint32_t {
                 uint32_t f = 0u;
                 if (_key_state[0x01] & 0x80u) f |= 0x0001u; // MK_LBUTTON
@@ -225,6 +227,7 @@ void Win::pump_window_events() {
                 _cursor_x = e.c;
                 _cursor_y = e.d;
             }
+            clamp_cursor();
             _host_x = e.c;
             _host_y = e.d;
             const bool down = e.b != 0;
@@ -509,7 +512,7 @@ void Win::register_user32() {
     u("LoadIconW",           2, &Win::k32_ret_one);
     u("LoadBitmapA",         2, &Win::u32_load_bitmap_a);
     u("LoadBitmapW",         2, &Win::u32_load_bitmap_a);
-    u("SetCursor",           1, &Win::k32_ret_one);
+    u("SetCursor",           1, &Win::u32_set_cursor);
     u("SetWindowLongA",      3, &Win::u32_set_window_long_a);
     u("SetWindowLongW",      3, &Win::u32_set_window_long_a);
     u("GetWindowLongA",      2, &Win::u32_get_window_long_a);
@@ -1230,10 +1233,62 @@ uint32_t Win::u32_set_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
     _cursor_warped = _host_x >= 0 && !_absolute_mouse;
     _cursor_x = static_cast<int32_t>(arg(regs, 0));
     _cursor_y = static_cast<int32_t>(arg(regs, 1));
+    clamp_cursor();
     return 1u;
 }
 
-uint32_t Win::u32_show_cursor(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 0) ? 0u : 0xFFFFFFFFu; }
+void Win::sync_pointer() {
+    abi::WmReq req{};
+    if (_cursor_count < 0 || !_cursor_handle) req.flags |= abi::kWmPointerHidden;
+    if (_cursor_clipped) {
+        req.flags |= abi::kWmPointerClip;
+        req.x = _clip_left;
+        req.y = _clip_top;
+        req.width = _clip_right - _clip_left;
+        req.height = _clip_bottom - _clip_top;
+    }
+    if (_gl_active) glWindowPointer(req.flags, req.x, req.y, req.width, req.height);
+    else if (_window) _window->set_pointer(req);
+}
+
+void Win::clamp_cursor() {
+    if (!_cursor_clipped) return;
+    if (_cursor_x < _clip_left) _cursor_x = _clip_left;
+    if (_cursor_y < _clip_top) _cursor_y = _clip_top;
+    if (_cursor_x >= _clip_right) _cursor_x = _clip_right - 1;
+    if (_cursor_y >= _clip_bottom) _cursor_y = _clip_bottom - 1;
+}
+
+uint32_t Win::u32_clip_cursor(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t p = arg(regs, 0);
+    if (p) {
+        if (!gptr(p, 16u)) return 0u;
+        const int32_t left = rd32(p), top = rd32(p+4), right = rd32(p+8), bottom = rd32(p+12);
+        if (right <= left || bottom <= top || left < -32768 || top < -32768 || right > 32768 || bottom > 32768) return 0u;
+        _clip_left = left;
+        _clip_top = top;
+        _clip_right = right;
+        _clip_bottom = bottom;
+    }
+    _cursor_clipped = p != 0;
+    clamp_cursor();
+    sync_pointer();
+    return 1u;
+}
+
+uint32_t Win::u32_set_cursor(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t prev = _cursor_handle;
+    _cursor_handle = arg(regs, 0);
+    if ((!prev) != (!_cursor_handle)) sync_pointer();
+    return prev;
+}
+
+uint32_t Win::u32_show_cursor(Machine&, abi::x86::VmRegs& regs) {
+    const bool hidden = _cursor_count < 0;
+    _cursor_count += arg(regs, 0) ? 1 : -1;
+    if (hidden != (_cursor_count < 0)) sync_pointer();
+    return static_cast<uint32_t>(_cursor_count);
+}
 
 uint32_t Win::u32_get_dc(Machine&, abi::x86::VmRegs& regs) {
     HandleObj o; o.kind = HandleKind::kDc; o.aux0 = arg(regs, 0);

@@ -276,6 +276,7 @@ bool Win::ensure_gl_context(uint32_t w, uint32_t h) {
         return false;
     }
     _gl_active = true;
+    sync_pointer();
     _gl_width = glGetWidth();
     _gl_height = glGetHeight();
     _gl_has_hw3d = glHasHw3d();

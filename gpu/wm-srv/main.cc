@@ -92,6 +92,8 @@ struct Window {
     bool     bo_vram[2]{false, false};
     uint32_t active_slot = 0u;
     bool     has_buf = false;
+    bool     hide_pointer = false;
+    wm::Rect pointer_clip{};
     char     title[32]{};
     abi::WmEvent evq[kMaxWinEvents]{};
     uint32_t ev_head = 0u;
@@ -104,6 +106,13 @@ struct Window {
              ev.type == static_cast<uint16_t>(abi::WmEvType::kPointerMove))) {
             abi::WmEvent& prev = evq[(ev_tail - 1u) % kMaxWinEvents];
             if (prev.type == ev.type && prev.win_id == ev.win_id) {
+                if ((ev.pad & prev.pad & abi::kWmPointerDelta) != 0u) {
+                    prev.a = ev.a;
+                    prev.b = ev.b;
+                    prev.c += ev.c;
+                    prev.d += ev.d;
+                    return;
+                }
                 prev = ev;
                 return;
             }
@@ -223,12 +232,49 @@ struct Compositor {
         return kNodeSessionBase;
     }
 
+    bool pointer_released = false;
+    bool consume_click = false, consume_escape = false;
+    int32_t abs_x = -1, abs_y = -1;
+
+    Window* pointer_owner() {
+        if (pointer_released || drag_win_id || resize_win_id || !focused_id) return nullptr;
+        const int i = find_win_idx(static_cast<uint32_t>(focused_id));
+        return i < 0 ? nullptr : &wins[i];
+    }
+
+    bool pointer_hidden() {
+        Window* w = pointer_owner();
+        if (!w || !w->hide_pointer) return false;
+        const auto r = w->content_rect();
+        return cur_x >= r.x0 && cur_x < r.x1 && cur_y >= r.y0 && cur_y < r.y1;
+    }
+
+    void confine_pointer() {
+        Window* w = pointer_owner();
+        if (!w || w->pointer_clip.empty()) return;
+        const auto c = w->pointer_clip;
+        auto r = wm::intersect(w->content_rect(), {w->x + c.x0, w->y + c.y0, w->x + c.x1, w->y + c.y1});
+        r = wm::intersect(r, {0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)});
+        if (r.empty()) return;
+        if (cur_x < r.x0) cur_x = r.x0;
+        if (cur_y < r.y0) cur_y = r.y0;
+        if (cur_x >= r.x1) cur_x = r.x1 - 1;
+        if (cur_y >= r.y1) cur_y = r.y1 - 1;
+    }
+
+    void refresh_pointer() {
+        if (!hw_cursor) damage(wm::Rect::xywh(cur_x, cur_y, 10, 12));
+        confine_pointer();
+        if (hw_cursor) update_hw_cursor();
+        else damage(wm::Rect::xywh(cur_x, cur_y, 10, 12));
+    }
+
     void update_hw_cursor() {
         if (fb_ctl_fd < 0 || !ring) return;
         char cmd[48];
-        const size_t p = usr::fmt_buf(cmd, "cursor %u %u 1",
+        const size_t p = usr::fmt_buf(cmd, "cursor %u %u %u",
                                       static_cast<unsigned>(cur_x < 0 ? 0 : cur_x),
-                                      static_cast<unsigned>(cur_y < 0 ? 0 : cur_y));
+                                      static_cast<unsigned>(cur_y < 0 ? 0 : cur_y), pointer_hidden() ? 0u : 1u);
         (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fb_ctl_fd),
                                                   reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(p), 0, 130));
     }
@@ -312,6 +358,9 @@ struct Compositor {
         }
         const bool had_focus = focused_id != 0;
         focused_id = new_focus_id;
+        pointer_released = consume_click = consume_escape = false;
+        abs_x = abs_y = -1;
+        refresh_pointer();
         if (!focused_id) {
             release_input();
         } else if (!had_focus) {
@@ -787,7 +836,7 @@ struct Compositor {
             }
         }
 
-        if (!hw_cursor) emit_sw_cursor(dst_bo);
+        if (!hw_cursor && !pointer_hidden()) emit_sw_cursor(dst_bo);
 
         (void)drm->submit();
         if (double_buf) {
@@ -803,6 +852,7 @@ struct Compositor {
 
         bool need_composite = false;
         bool cursor_moved = false;
+        int32_t dx = 0, dy = 0;
         const int32_t old_cur_x = cur_x, old_cur_y = cur_y;
 
         if (mouse_fd >= 0 && io_page) {
@@ -818,16 +868,30 @@ struct Compositor {
                 const auto& ev = evs[i];
                 const auto t = static_cast<abi::InputEvType>(ev.type);
                 if (t == abi::InputEvType::kRel) {
-                    if (ev.code == 0) { cur_x += ev.value; cursor_moved = true; }
-                    else if (ev.code == 1) { cur_y += ev.value; cursor_moved = true; }
+                    if (ev.code == 0) { dx += ev.value; cur_x += ev.value; cursor_moved = true; }
+                    else if (ev.code == 1) { dy += ev.value; cur_y += ev.value; cursor_moved = true; }
                 } else if (t == abi::InputEvType::kAbs) {
-                    if (ev.code == 0) { cur_x = static_cast<int32_t>((static_cast<uint64_t>(ev.value) * width) / 65536u); cursor_moved = true; }
-                    else if (ev.code == 1) { cur_y = static_cast<int32_t>((static_cast<uint64_t>(ev.value) * height) / 65536u); cursor_moved = true; }
+                    if (ev.code == 0) {
+                        const int32_t v = static_cast<int32_t>((static_cast<uint64_t>(ev.value) * width) / 65536u);
+                        if (abs_x >= 0) dx += v - abs_x;
+                        abs_x = cur_x = v;
+                        cursor_moved = true;
+                    } else if (ev.code == 1) {
+                        const int32_t v = static_cast<int32_t>((static_cast<uint64_t>(ev.value) * height) / 65536u);
+                        if (abs_y >= 0) dy += v - abs_y;
+                        abs_y = cur_y = v;
+                        cursor_moved = true;
+                    }
                 } else if (t == abi::InputEvType::kBtn) {
+                    confine_pointer();
                     if (cur_x < 0) cur_x = 0;
                     if (cur_y < 0) cur_y = 0;
                     if (cur_x >= static_cast<int32_t>(width)) cur_x = static_cast<int32_t>(width) - 1;
                     if (cur_y >= static_cast<int32_t>(height)) cur_y = static_cast<int32_t>(height) - 1;
+                    if (ev.code == 0 && ev.value == 0 && consume_click) {
+                        consume_click = false;
+                        continue;
+                    }
                     if (ev.code == 0 && ev.value == 1) {
                         const int hit = hit_test(cur_x, cur_y);
                         if (hit >= 0) {
@@ -839,11 +903,17 @@ struct Compositor {
                             const wm::Rect rg = w.resize_grip_rect();
                             const wm::Rect tb = w.title_rect();
                             const wm::Rect cr = w.content_rect();
-                            if (!cb.empty() && cur_x >= cb.x0 && cur_x < cb.x1 && cur_y >= cb.y0 && cur_y < cb.y1) {
+                            if (cur_x >= cr.x0 && cur_x < cr.x1 && cur_y >= cr.y0 && cur_y < cr.y1 &&
+                                pointer_released) {
+                                pointer_released = false;
+                                consume_click = true;
+                                refresh_pointer();
+                                dx = dy = 0;
+                            } else if (!cb.empty() && cur_x >= cb.x0 && cur_x < cb.x1 && cur_y >= cb.y0 && cur_y < cb.y1) {
                                 w.push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kClose), 0, w.id, 0, 0, 0, 0});
                             } else if (!mb.empty() && cur_x >= mb.x0 && cur_x < mb.x1 && cur_y >= mb.y0 && cur_y < mb.y1) {
                                 toggle_maximize(static_cast<uint32_t>(hit));
-                            } else if (!rg.empty() && (w.flags & abi::kWmFlagMaximized) == 0u &&
+                            } else if (w.pointer_clip.empty() && !rg.empty() && (w.flags & abi::kWmFlagMaximized) == 0u &&
                                        cur_x >= rg.x0 && cur_x < rg.x1 && cur_y >= rg.y0 && cur_y < rg.y1) {
                                 resize_win_id = w.id;
                                 resize_start_x = cur_x;
@@ -871,7 +941,7 @@ struct Compositor {
                             resize_win_id = 0u;
                         } else if (drag_win_id != 0u) {
                             drag_win_id = 0u;
-                        } else if (focused_id > 0) {
+                        } else if (!pointer_released && focused_id > 0) {
                             const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
                             if (idx >= 0) {
                                 const wm::Rect cr = wins[idx].content_rect();
@@ -879,7 +949,7 @@ struct Compositor {
                                                                   wins[idx].id, 0, 0, cur_x - cr.x0, cur_y - cr.y0});
                             }
                         }
-                    } else if (focused_id > 0) {
+                    } else if (!pointer_released && focused_id > 0) {
                         const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
                         if (idx >= 0) {
                             const wm::Rect cr = wins[idx].content_rect();
@@ -892,6 +962,7 @@ struct Compositor {
         }
 
         if (cursor_moved) {
+            confine_pointer();
             if (cur_x < 0) cur_x = 0;
             if (cur_y < 0) cur_y = 0;
             if (cur_x >= static_cast<int32_t>(width)) cur_x = static_cast<int32_t>(width) - 1;
@@ -934,13 +1005,15 @@ struct Compositor {
                 } else {
                     drag_win_id = 0u;
                 }
-            } else if (focused_id > 0) {
+            } else if (!pointer_released && focused_id > 0) {
                 const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
                 if (idx >= 0) {
                     const wm::Rect cr = wins[idx].content_rect();
                     if (cur_x >= cr.x0 && cur_x < cr.x1 && cur_y >= cr.y0 && cur_y < cr.y1) {
-                        wins[idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kPointerMove), 0,
-                                                          wins[idx].id, cur_x - cr.x0, cur_y - cr.y0, 0, 0});
+                        const bool clipped = !wins[idx].pointer_clip.empty();
+                        const uint16_t flags = clipped ? abi::kWmPointerDelta : 0;
+                        wins[idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kPointerMove), flags,
+                                                          wins[idx].id, cur_x - cr.x0, cur_y - cr.y0, clipped ? dx : 0, clipped ? dy : 0});
                     }
                 }
             }
@@ -958,6 +1031,20 @@ struct Compositor {
             for (size_t i = 0; i < count; ++i) {
                 const auto& ev = evs[i];
                 if (static_cast<abi::InputEvType>(ev.type) != abi::InputEvType::kKey) continue;
+                if (ev.code == 1 && consume_escape) {
+                    if (ev.value == 0) consume_escape = false;
+                    continue;
+                }
+                // Ctrl+Alt+Esc releases a captured pointer until the next click in the client.
+                if (ev.value == 1 && ev.code == 1 && (ev.mods & abi::kModCtrl) && (ev.mods & abi::kModAlt)) {
+                    Window* w = pointer_owner();
+                    if (w && (w->hide_pointer || !w->pointer_clip.empty())) {
+                        pointer_released = consume_escape = true;
+                        refresh_pointer();
+                        need_composite = true;
+                        continue;
+                    }
+                }
                 if (ev.value == 1 && (ev.mods & abi::kModAlt) != 0u && ev.ascii == '\t' && z_count > 1u) {
                     raise_idx(z_order[z_count - 1u]);
                     need_composite = true;
@@ -1079,6 +1166,25 @@ struct Compositor {
             wins[idx].flags &= ~abi::kWmFlagMaximized;
             resize_window_idx(static_cast<uint32_t>(idx), req.width, req.height);
             composite();
+            return 0;
+        }
+        if (op == abi::WmOp::kSetPointer) {
+            const int idx = find_win_idx(req.win_id);
+            if (idx < 0 || wins[idx].session_fid != session_fid) return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
+            Window& w = wins[idx];
+            wm::Rect clip{};
+            if (req.flags & abi::kWmPointerClip) {
+                if (req.x < -65536 || req.x > 65536 || req.y < -65536 || req.y > 65536 ||
+                    !req.width || req.width > 65536 || !req.height || req.height > 65536) return abi::kErrInval;
+                clip = wm::Rect::xywh(req.x, req.y, req.width, req.height);
+            }
+            w.hide_pointer = (req.flags & abi::kWmPointerHidden) != 0u;
+            w.pointer_clip = clip;
+            if (focused_id == static_cast<int32_t>(w.id)) {
+                if (!w.hide_pointer && clip.empty()) pointer_released = false;
+                refresh_pointer();
+                if (!hw_cursor) composite();
+            }
             return 0;
         }
         if (op == abi::WmOp::kSetFullscreen) {
