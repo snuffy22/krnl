@@ -1158,10 +1158,14 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
         "winmm.dll", "wsock32.dll", "ws2_32.dll", "ddraw.dll",
         "dsound.dll", "dinput.dll", "opengl32.dll", "glu32.dll", "ole32.dll", "shell32.dll", "version.dll",
-        "comctl32.dll", "comdlg32.dll", "winspool.drv", "crtdll.dll", "msvcrt.dll",
+        "comctl32.dll", "comdlg32.dll", "winspool.drv", "crtdll.dll", "msvcrt.dll", "iphlpapi.dll",
     };
     uint32_t fake_base = 0x70000000u;
     for (const char* b : kBuiltins) {
+        if (strcmp(b, "iphlpapi.dll") == 0) {
+            const char* offline = ::getenv("VRTL_WIN_OFFLINE_WSA2");
+            if (!offline || offline[0] != '1') continue;
+        }
         if (strcmp(b, "msvcrt.dll") == 0) {
             const char* native = ::getenv("VRTL_WIN_NATIVE_CRT");
             if (native && strcmp(native, "1") == 0) continue;

@@ -701,6 +701,7 @@ private:
 
     // wsock32
     uint32_t ws_startup(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_unsupported(Machine&, abi::x86::VmRegs&);
     uint32_t ws_cleanup(Machine&, abi::x86::VmRegs&);
     uint32_t ws_get_last_error(Machine&, abi::x86::VmRegs&);
     uint32_t ws_socket(Machine&, abi::x86::VmRegs&);

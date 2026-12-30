@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "win.h"
+#include "libc/stdlib.h"
 
 #include "GL/gl.h"
 #include "libc/arpa/inet.h"
@@ -544,6 +545,20 @@ void Win::register_wsock32() {
     auto reg = [&](const char* dll, const char* name, uint16_t ord, uint8_t n, ApiFn fn) {
         register_api(dll, name, ord, n, fn);
     };
+    const char* offline = ::getenv("VRTL_WIN_OFFLINE_WSA2");
+    if (offline && offline[0] == '1') {
+        reg("iphlpapi.dll", "GetRTTAndHopCount", 0, 4, &Win::k32_ret_zero);
+        // Games resolve the Winsock 2 exports even in single-player mode.
+        reg("ws2_32.dll", "WSAConnect", 0, 7, &Win::ws_unsupported);
+        reg("ws2_32.dll", "WSAEnumNetworkEvents", 0, 3, &Win::ws_unsupported);
+        reg("ws2_32.dll", "WSAEnumProtocolsA", 0, 3, &Win::k32_ret_zero);
+        reg("ws2_32.dll", "WSAEventSelect", 0, 3, &Win::ws_unsupported);
+        reg("ws2_32.dll", "WSARecv", 0, 7, &Win::ws_unsupported);
+        reg("ws2_32.dll", "WSARecvFrom", 0, 9, &Win::ws_unsupported);
+        reg("ws2_32.dll", "WSASend", 0, 7, &Win::ws_unsupported);
+        reg("ws2_32.dll", "WSASendTo", 0, 9, &Win::ws_unsupported);
+        reg("ws2_32.dll", "WSASocketA", 0, 6, &Win::ws_unsupported);
+    }
     for (const char* dll : {"wsock32.dll", "ws2_32.dll"}) {
         reg(dll, "WSAStartup",       115, 2, &Win::ws_startup);
         reg(dll, "WSACleanup",       116, 0, &Win::ws_cleanup);
@@ -1994,19 +2009,25 @@ uint32_t Win::mm_joy_get_pos(Machine&, abi::x86::VmRegs&) {
 // --- wsock32 / ws2_32 ---
 
 uint32_t Win::ws_startup(Machine&, abi::x86::VmRegs& regs) {
+    const char* offline = ::getenv("VRTL_WIN_OFFLINE_WSA2");
+    const bool wsa2 = offline && offline[0] == '1' && arg(regs, 0) == 0x0202u;
     const uint32_t data = arg(regs, 1);
     if (data && gptr(data, 400u)) {
         memset(gptr(data, 400u), 0, 400u);
-        wr16(data + 0u, 0x0101u);
-        wr16(data + 2u, 0x0101u);
-        write_cstr(data + 4u, 257u, "krnl vrtl WinSock 1.1");
+        wr16(data + 0u, wsa2 ? 0x0202u : 0x0101u);
+        wr16(data + 2u, wsa2 ? 0x0202u : 0x0101u);
+        write_cstr(data + 4u, 257u, wsa2 ? "krnl vrtl WinSock 2.2 (offline)" : "krnl vrtl WinSock 1.1");
         write_cstr(data + 261u, 129u, "Running");
     } else if (data && gptr(data, 16u)) {
-        wr16(data + 0u, 0x0101u);
-        wr16(data + 2u, 0x0101u);
+        wr16(data + 0u, wsa2 ? 0x0202u : 0x0101u);
+        wr16(data + 2u, wsa2 ? 0x0202u : 0x0101u);
         write_cstr(data + 4u, 12u, "WinSock 1.1");
     }
     return 0u;
+}
+uint32_t Win::ws_unsupported(Machine&, abi::x86::VmRegs&) {
+    _wsa_error = 10013u; // WSAEACCES (offline)
+    return 0xFFFFFFFFu;
 }
 uint32_t Win::ws_cleanup(Machine&, abi::x86::VmRegs&) { return 0u; }
 uint32_t Win::ws_get_last_error(Machine&, abi::x86::VmRegs&) { return _wsa_error; }

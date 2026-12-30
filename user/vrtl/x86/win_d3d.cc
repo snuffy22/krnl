@@ -153,8 +153,8 @@ void write_d3d_device_desc7(Win& w, uint32_t va) {
     };
     fill_prim_caps(va + 4u);   // dpcLineCaps
     fill_prim_caps(va + 60u);  // dpcTriCaps
-    w.wr32(va + 116u, 0x00000A00u); // dwDeviceRenderBitDepth: DDBD_16 | DDBD_32
-    w.wr32(va + 120u, 0x00000E00u); // dwDeviceZBufferBitDepth: DDBD_16 | DDBD_24 | DDBD_32
+    w.wr32(va + 116u, 0x00000500u); // dwDeviceRenderBitDepth: DDBD_16 | DDBD_32
+    w.wr32(va + 120u, 0x00000700u); // dwDeviceZBufferBitDepth: DDBD_16 | DDBD_24 | DDBD_32
     w.wr32(va + 124u, 1u);          // dwMinTextureWidth
     w.wr32(va + 128u, 1u);          // dwMinTextureHeight
     w.wr32(va + 132u, 2048u);       // dwMaxTextureWidth
