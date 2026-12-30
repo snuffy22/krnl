@@ -11,6 +11,7 @@
 #include "libc/netinet/in.h"
 #include "libc/poll.h"
 #include "libc/stdio.h"
+#include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/sys/ioctl.h"
 #include "libc/sys/socket.h"
@@ -332,6 +333,12 @@ uint32_t Win::def_wndproc_dispatch(abi::x86::VmRegs& regs, uint32_t hwnd, uint32
         }
     }
     if (w.class_name == "edit" || w.class_name == "#129") {
+        if (msg == 0x00B0u /* EM_GETSEL */) {
+            const uint32_t pos = static_cast<uint32_t>(w.title.size());
+            if (wp) wr32(wp, pos);
+            if (lp) wr32(lp, pos);
+            return pos | (pos << 16);
+        }
         if (msg == kWmLButtonDown) { _focus_hwnd = hwnd; return 0u; }
         if (msg == kWmChar) {
             if (wp == 0x08u) {
@@ -484,6 +491,7 @@ void Win::register_user32() {
     u("ReleaseDC",           2, &Win::u32_release_dc);
     u("BeginPaint",          2, &Win::u32_begin_paint);
     u("EndPaint",            2, &Win::u32_end_paint);
+    u("ValidateRect",        2, &Win::k32_ret_one);
     u("GetActiveWindow",     0, &Win::u32_get_active_window);
     u("GetForegroundWindow", 0, &Win::u32_get_active_window);
     u("SetForegroundWindow", 1, &Win::k32_ret_one);
@@ -934,6 +942,8 @@ uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
+    // A control can invalidate itself on every paint. Keep host input flowing in that case.
+    if (!_msg_queue.empty() && _msg_queue.front().msg == kWmPaint) pump_window_events();
     const uint32_t msg_va = arg(regs, 0);
     const uint32_t filter_hwnd = arg(regs, 1);
     const uint32_t filter_min = arg(regs, 2);
@@ -1189,7 +1199,8 @@ uint32_t Win::u32_get_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_set_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
-    _cursor_warped = _host_x >= 0;
+    const char* absolute = ::getenv("VRTL_WIN_ABSOLUTE_MOUSE");
+    _cursor_warped = _host_x >= 0 && !(absolute && absolute[0] == '1');
     _cursor_x = static_cast<int32_t>(arg(regs, 0));
     _cursor_y = static_cast<int32_t>(arg(regs, 1));
     return 1u;

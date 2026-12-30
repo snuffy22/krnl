@@ -265,6 +265,18 @@ uint32_t Win::find_pe_resource(uint32_t hmod, uint32_t type_id, const std::strin
 }
 
 void Win::register_compat() {
+    register_api("msvfw32.dll", "ICInfo", 0, 3, &Win::k32_ret_zero);
+    register_api("dplayx.dll", "DirectPlayCreate", 1, 3, &Win::k32_ret_efail);
+    register_api("dplayx.dll", "DirectPlayLobbyCreateA", 4, 5, &Win::k32_ret_efail);
+    register_api("dplayx.dll", "DirectPlayEnumerateA", 2, 2, &Win::k32_ret_zero);
+
+    // Without an input method there is no context. Preserve the stdcall stack cleanup.
+    register_api("imm32.dll", "ImmAssociateContext", 0, 2, &Win::k32_ret_zero);
+    register_api("imm32.dll", "ImmGetContext", 0, 1, &Win::k32_ret_zero);
+    register_api("imm32.dll", "ImmNotifyIME", 0, 4, &Win::k32_ret_zero);
+    register_api("imm32.dll", "ImmReleaseContext", 0, 2, &Win::k32_ret_zero);
+    register_api("imm32.dll", "ImmSetOpenStatus", 0, 2, &Win::k32_ret_zero);
+
     // --- Native x86 x87 FPU stubs for crtdll/msvcrt ---
     // _ftol: pops ST(0), truncates toward zero, returns 64-bit int in EDX:EAX
     static constexpr uint8_t kFtolCode[] = {
@@ -1011,6 +1023,8 @@ uint32_t Win::k32_set_end_of_file(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_get_temp_path_a(Machine&, abi::x86::VmRegs& regs) {
+    // A fresh guest drive has no Windows installation to provide this directory.
+    (void)win_mkdir("C:\\TEMP");
     return write_cstr(arg(regs, 1), arg(regs, 0), "C:\\TEMP\\");
 }
 
@@ -2312,19 +2326,23 @@ uint32_t Win::gdi_get_dib_color_table(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::gdi_get_palette_entries(Machine&, abi::x86::VmRegs& r) {
+    HandleObj* obj = get_handle(arg(r, 0), HandleKind::kPalette);
+    uint32_t* entries = obj && obj->ddp ? obj->ddp->entries : _gdi_palette;
     const uint32_t start = arg(r, 1), count = arg(r, 2), dst = arg(r, 3);
     if (!dst) return 256;
     if (start >= 256) return 0;
     const uint32_t n = count < 256 - start ? count : 256 - start;
     if (!gptr(dst, n * 4)) return 0;
     for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t rgb = _gdi_palette[start + i];
+        const uint32_t rgb = entries[start + i];
         wr32(dst + 4*i, ((rgb & 255) << 16) | (rgb & 0xff00) | (rgb >> 16));
     }
     return n;
 }
 
 uint32_t Win::gdi_set_palette_entries(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* obj = get_handle(arg(regs, 0), HandleKind::kPalette);
+    uint32_t* entries = obj && obj->ddp ? obj->ddp->entries : _gdi_palette;
     const uint32_t start = arg(regs, 1), count = arg(regs, 2), tbl = arg(regs, 3);
     if (!tbl || start >= 256u) return 0u;
     uint32_t set_n = 0;
@@ -2332,7 +2350,7 @@ uint32_t Win::gdi_set_palette_entries(Machine&, abi::x86::VmRegs& regs) {
         const uint32_t r = rd8(tbl + i * 4u + 0u);
         const uint32_t g = rd8(tbl + i * 4u + 1u);
         const uint32_t b = rd8(tbl + i * 4u + 2u);
-        _gdi_palette[start + i] = (r << 16) | (g << 8) | b;
+        entries[start + i] = (r << 16) | (g << 8) | b;
         ++set_n;
     }
     return set_n;
@@ -2658,6 +2676,8 @@ uint32_t Win::gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::gdi_get_nearest_palette_index(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* obj = get_handle(arg(regs, 0), HandleKind::kPalette);
+    uint32_t* entries = obj && obj->ddp ? obj->ddp->entries : _gdi_palette;
     const uint32_t cr = arg(regs, 1);
     const int32_t tr = static_cast<int32_t>(cr & 0xFFu);
     const int32_t tg = static_cast<int32_t>((cr >> 8) & 0xFFu);
@@ -2665,9 +2685,9 @@ uint32_t Win::gdi_get_nearest_palette_index(Machine&, abi::x86::VmRegs& regs) {
     uint32_t best = 0u;
     int32_t best_dist = 0x7FFFFFFF;
     for (uint32_t i = 0; i < 256u; ++i) {
-        const int32_t r = static_cast<int32_t>((_gdi_palette[i] >> 16) & 0xFFu);
-        const int32_t g = static_cast<int32_t>((_gdi_palette[i] >> 8) & 0xFFu);
-        const int32_t b = static_cast<int32_t>(_gdi_palette[i] & 0xFFu);
+        const int32_t r = static_cast<int32_t>((entries[i] >> 16) & 0xFFu);
+        const int32_t g = static_cast<int32_t>((entries[i] >> 8) & 0xFFu);
+        const int32_t b = static_cast<int32_t>(entries[i] & 0xFFu);
         const int32_t d = (r - tr) * (r - tr) + (g - tg) * (g - tg) + (b - tb) * (b - tb);
         if (d < best_dist) {
             best_dist = d;
@@ -3675,7 +3695,10 @@ uint32_t Win::gdi_create_palette(Machine&, abi::x86::VmRegs& regs) {
             _gdi_palette[i] = (r << 16) | (g << 8) | b;
         }
     }
-    HandleObj obj; obj.kind = HandleKind::kPalette;
+    HandleObj obj;
+    obj.kind = HandleKind::kPalette;
+    obj.ddp = std::make_unique<DDrawPalette>();
+    memcpy(obj.ddp->entries, _gdi_palette, sizeof(_gdi_palette));
     return alloc_handle(std::move(obj));
 }
 

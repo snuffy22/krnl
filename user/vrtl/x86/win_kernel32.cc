@@ -128,6 +128,7 @@ void Win::register_kernel32() {
     k("_lclose", 1, &Win::k32_lclose);
     k("_llseek", 3, &Win::k32_llseek);
     k("_hread", 3, &Win::k32_hread);
+    k("_lread", 3, &Win::k32_hread);
     k("_hwrite", 3, &Win::k32_hwrite);
     k("CreateFileA",                7, &Win::k32_create_file_a);
     k("ReadFile",                   5, &Win::k32_read_file);
