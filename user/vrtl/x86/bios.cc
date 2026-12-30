@@ -125,6 +125,9 @@ void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
         if (which == kMouseHandler) return _mouse.interrupt(machine, regs);
         const uint32_t ticks = bda<uint32_t>(kTicks) + 1u;
         set_bda(kTicks, ticks < kTicksPerDay ? ticks : 0u);
+        // DOS programs also use the BIOS floppy motor countdown as a tick timer.
+        constexpr uint32_t kMotorTimeout = 0x40;
+        if (const uint8_t remaining = bda<uint8_t>(kMotorTimeout)) set_bda(kMotorTimeout, static_cast<uint8_t>(remaining - 1u));
         constexpr uint32_t kDefault1c = (static_cast<uint32_t>(kRom) << 16) | (0x1Cu * kStub);
         if (which == kTimer && (at - kHandlers) % kHandler == 2u && !(regs.cr0 & kCr0Pe) && !takes(0x1Cu) &&
             _vm.get<uint32_t>(0x1Cu * 4u) == kDefault1c && _vm.get<uint8_t>(linear(kRom, 0x1Cu * kStub)) == 0xCFu) {
