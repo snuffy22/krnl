@@ -653,6 +653,12 @@ struct Compositor {
 
     void composite() {
         if (!drm_ready || !drm) return;
+        // Restore the console framebuffer once the last desktop client releases input.
+        if (!z_count && double_buf) {
+            (void)drm->page_flip(abi::kDrmHandleScanout);
+            damage_all();
+            return;
+        }
 
         // Zero-copy fullscreen direct scanout fast path:
         // When the topmost window is fullscreen, opaque, matches the display scanout geometry
