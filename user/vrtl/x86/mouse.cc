@@ -110,7 +110,8 @@ void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width
     }
     static const PixelOriginY pixel_origin = parse_pixel_origin_y();
     const int32_t dx = pixel_origin.enabled ? raw_dx : raw_dx * _s.ratio_x / 8;
-    const int32_t dy = pixel_origin.enabled ? (first && !_warped ? _s.y - pixel_origin.y : raw_dy) : raw_dy * _s.ratio_y / 8;
+    // The first host event has no previous position, even after an INT 33h cursor warp.
+    const int32_t dy = pixel_origin.enabled ? (first ? _s.y - pixel_origin.y : raw_dy) : raw_dy * _s.ratio_y / 8;
     _s.motion_x = static_cast<int16_t>(_s.motion_x + dx), _s.motion_y = static_cast<int16_t>(_s.motion_y + dy);
     _mickeys_x = static_cast<int16_t>(_mickeys_x + dx), _mickeys_y = static_cast<int16_t>(_mickeys_y + dy);
     uint16_t events = dx || dy ? uint16_t{kMoved} : uint16_t{0};
