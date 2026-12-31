@@ -35,6 +35,8 @@ A minimal, portable, **multi-server, multi-kernel** operating system written in 
 
 On `riscv64`, krnl preserves all 32 vector registers and vector control state across scheduling, `fork`, and signal delivery (requiring `v` in `riscv,isa-extensions` on all enabled harts and uniform VLEN 128–1024 bits; exercise with `EXT2_TOOLS=rvvtest` under QEMU `-cpu rv64,v=true,vlen=256`).
 
+On x86-64, the [native build guide](scripts/selfhost/README.md) covers bootstrapping Rivr and rebuilding krnl from an interactive krnl shell.
+
 ## Subsystems
 
 - **Graphics, 3D & Compositing:** User-space `gpu-srv` with drivers for AMD (RDNA 2/3, GCN), Intel (Gen6, DG1/Xe), NVIDIA (Tesla, Fermi), VirGL, and software rasterization; native OpenGL and Vulkan stacks with an in-tree shader compiler; cross-process capability-backed shared GEM BOs; and the `wm-srv` compositing window manager with fullscreen direct scanout.
