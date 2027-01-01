@@ -1,11 +1,11 @@
 #!/bin/sh
 # build.sh: AV1 decoder tests -> objs/host/av1-test/{av1_cmp,av1_gen,av1_fuzz}
-# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 # Usage: build.sh [run [photo.y4m]]; run needs the programs of streams.sh and compares all pictures with dav1d
 cd "$(dirname "$0")/../../.." || exit 1
 T=tests/host/av1-test O=objs/host/av1-test; mkdir -p "$O"
-F="-std=c++20 -g1 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -Iinclude -Iuser -Ilib"
+F="-std=c++20 -pthread -g1 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -Iinclude -Iuser -Ilib"
 for p in av1_cmp av1_gen; do rm -f $O/$p; clang++ $F -O2 $T/$p.cc -o $O/$p || exit 1; done
 [ "$1" = run ] || exit 0
 rm -f $O/av1_fuzz

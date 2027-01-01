@@ -1,6 +1,6 @@
 // AV1 sample processing: inverse transforms, intra prediction, loop filter, CDEF, upscaling, loop restoration
 // and film grain (AV1 Bitstream & Decoding Process Specification, sections 7.11 to 7.18)
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
@@ -704,14 +704,20 @@ struct EdgeLimits {
 };
 
 // taps: 4, 6 (chroma), 8 or 14. p[0] and q[0] are next to the edge.
-template<int taps> AV1_INLINE void filter_edge_lanes(I16x8* p, I16x8* q, const EdgeLimits& e, int bit_depth) {
+template<int taps> AV1_INLINE bool filter_edge_lanes(I16x8* p, I16x8* q, const EdgeLimits& e, int bit_depth) {
     const I16x8 dp = absdiff(p[1], p[0]), dq = absdiff(q[1], q[0]);
     const I16x8 hev = (dp > e.thresh) | (dq > e.thresh);
     const I16x8 step = absdiff(p[0], q[0]);
     I16x8 mask = (dp <= e.limit) & (dq <= e.limit) & (step + step + (absdiff(p[1], q[1]) >> 1) <= e.blimit);
     if constexpr (taps >= 6) mask &= (absdiff(p[2], p[1]) <= e.limit) & (absdiff(q[2], q[1]) <= e.limit);
     if constexpr (taps >= 8) mask &= (absdiff(p[3], p[2]) <= e.limit) & (absdiff(q[3], q[2]) <= e.limit);
-    if (!any(mask)) return;
+    if (!any(mask)) return false;
+    // A constant neighbourhood is unchanged by both the narrow and wide
+    // filters. Skip the inverse transpose and stores on these edges too.
+    I16x8 diff = p[0] ^ q[0];
+    constexpr int reach = taps == 14 ? 7 : taps == 6 ? 3 : taps == 8 ? 4 : 2;
+    for (int i = 1; i < reach; ++i) diff |= (p[i] ^ p[0]) | (q[i] ^ q[0]);
+    if (!any(diff & mask)) return false;
 
     I16x8 flat{}, flat2{}, w8p[3], w8q[3], w14p[6], w14q[6];
     // Section 7.14.6.4
@@ -761,19 +767,20 @@ template<int taps> AV1_INLINE void filter_edge_lanes(I16x8* p, I16x8* q, const E
         q[i] = select(thin, nq[i], q[i]);
     }
     if constexpr (taps >= 6) {
-        if (!any(flat)) return;
+        if (!any(flat)) return true;
         for (int i = 0; i < (taps == 6 ? 2 : 3); ++i) {
             p[i] = select(flat, w8p[i], p[i]);
             q[i] = select(flat, w8q[i], q[i]);
         }
         if constexpr (taps == 14) {
-            if (!any(flat2)) return;
+            if (!any(flat2)) return true;
             for (int i = 0; i < 6; ++i) {
                 p[i] = select(flat2, w14p[i], p[i]);
                 q[i] = select(flat2, w14q[i], q[i]);
             }
         }
     }
+    return true;
 }
 
 // count is 4 or 8 samples along the edge
@@ -787,7 +794,7 @@ template<int taps> inline void filter_edge_samples(Px* s, ptrdiff_t stride, bool
             p[i] = count == 8 ? load<I16x8>(s - (i + 1) * stride) : load4(s - (i + 1) * stride);
             q[i] = count == 8 ? load<I16x8>(s + i * stride) : load4(s + i * stride);
         }
-        filter_edge_lanes<taps>(p, q, e, bit_depth);
+        if (!filter_edge_lanes<taps>(p, q, e, bit_depth)) return;
         for (int i = 0; i < changed; ++i) {
             store_n(s - (i + 1) * stride, p[i], count);
             store_n(s + i * stride, q[i], count);
@@ -804,7 +811,7 @@ template<int taps> inline void filter_edge_samples(Px* s, ptrdiff_t stride, bool
         p[i] = t[(4 * parts - 1 - i) >> 3][(4 * parts - 1 - i) & 7];
         q[i] = t[(4 * parts + i) >> 3][(4 * parts + i) & 7];
     }
-    filter_edge_lanes<taps>(p, q, e, bit_depth);
+    if (!filter_edge_lanes<taps>(p, q, e, bit_depth)) return;
     for (int i = 0; i < 4 * parts; ++i) {
         t[(4 * parts - 1 - i) >> 3][(4 * parts - 1 - i) & 7] = p[i];
         t[(4 * parts + i) >> 3][(4 * parts + i) & 7] = q[i];
@@ -820,39 +827,64 @@ template<int taps> inline void filter_edge_samples(Px* s, ptrdiff_t stride, bool
 
 inline constexpr Px kCdefUnavailable = 0x7fff; // in the border around the picture
 
-// Section 7.15.2, returns the direction
-inline int cdef_direction(const Px* src, ptrdiff_t stride, int bit_depth, int& variance) {
-    static constexpr int kDiv[9] = {0, 840, 420, 280, 210, 168, 140, 120, 105};
-    int cost[8] = {}, partial[8][15] = {};
-    for (int i = 0; i < 8; ++i, src += stride) {
-        for (int j = 0; j < 8; ++j) {
-            const int x = (src[j] >> (bit_depth - 8)) - 128;
-            partial[0][i + j] += x;
-            partial[1][i + j / 2] += x;
-            partial[2][i] += x;
-            partial[3][3 + i - j / 2] += x;
-            partial[4][7 + i - j] += x;
-            partial[5][3 - i / 2 + j] += x;
-            partial[6][j] += x;
-            partial[7][i / 2 + j] += x;
+// Section 7.15.2. The partial sums of a direction occupy up to 15 lines.
+// Each line contains at most eight centred 8-bit samples, even at depth 12.
+struct CdefLines {
+    I16x8 lo{}, hi{};
+
+    template<int n> AV1_INLINE void add(I16x8 row) {
+        lo += __builtin_shufflevector(I16x8{}, row, 8 - n, 9 - n, 10 - n, 11 - n, 12 - n, 13 - n, 14 - n, 15 - n);
+        if constexpr (n)
+            hi += __builtin_shufflevector(row, I16x8{}, 8 - n, 9 - n, 10 - n, 11 - n, 12 - n, 13 - n, 14 - n, 15 - n);
+    }
+
+    // Pair the shortest lines from each end, then multiply their squares
+    // by 840 / length. Unpaired lines have eight samples.
+    template<int step> AV1_INLINE int cost() const {
+        I32x4 sum;
+        if constexpr (step == 0) {
+            sum = madd(lo, lo) * 105;
+        } else {
+            const auto other = step == 1 ? __builtin_shufflevector(hi, hi, 6, 5, 4, 3, 2, 1, 0, 7)
+                                         : __builtin_shufflevector(hi, hi, 2, 1, 0, 3, 4, 5, 6, 7);
+            const auto a = zip_lo(lo, other), b = zip_hi(lo, other);
+            const I32x4 wa = step == 1 ? I32x4{840, 420, 280, 210} : I32x4{420, 210, 140, 105};
+            const I32x4 wb = step == 1 ? I32x4{168, 140, 120, 105} : splat32(105);
+            sum = madd(a, a) * wa + madd(b, b) * wb;
         }
+        return (sum[0] + sum[1]) + (sum[2] + sum[3]);
     }
-    const auto sq = [&](int d, int i) AV1_INLINE_LAMBDA { return partial[d][i] * partial[d][i]; };
-    for (int i = 0; i < 8; ++i) {
-        cost[2] += sq(2, i);
-        cost[6] += sq(6, i);
-    }
-    cost[2] *= kDiv[8];
-    cost[6] *= kDiv[8];
-    for (int d = 0; d < 8; d += 4) {
-        for (int i = 0; i < 7; ++i) cost[d] += (sq(d, i) + sq(d, 14 - i)) * kDiv[i + 1];
-        cost[d] += sq(d, 7) * kDiv[8];
-    }
-    for (int d = 1; d < 8; d += 2) {
-        for (int j = 0; j < 5; ++j) cost[d] += sq(d, 3 + j);
-        cost[d] *= kDiv[8];
-        for (int j = 0; j < 3; ++j) cost[d] += (sq(d, j) + sq(d, 10 - j)) * kDiv[2 * j + 2];
-    }
+};
+
+inline int cdef_direction(const Px* src, ptrdiff_t stride, int bit_depth, int& variance) {
+    I16x8 rows[8];
+    CdefLines diag, reverse;
+    unroll<8>([&](auto i) AV1_INLINE_LAMBDA {
+        const I16x8 x = (load<I16x8>(src + i.v * stride) >> (bit_depth - 8)) - splat(128);
+        rows[i.v] = x;
+        diag.add<i.v>(x);
+        reverse.add<7 - i.v>(x); // same costs when the line numbers are reversed
+    });
+    int cost[8];
+    cost[0] = diag.cost<1>();
+    cost[4] = reverse.cost<1>();
+    // The shallower angles shift by one sample per pair of rows.
+    const auto angles = [&](int d, int step) AV1_INLINE_LAMBDA {
+        CdefLines a, straight, b;
+        unroll<4>([&](auto i) AV1_INLINE_LAMBDA {
+            const auto x = rows[2 * i.v] + rows[2 * i.v + 1];
+            a.add<3 - i.v>(x);
+            straight.add<0>(x);
+            b.add<i.v>(x);
+        });
+        cost[d - step] = a.cost<2>();
+        cost[d] = straight.cost<0>();
+        cost[d + step] = b.cost<2>();
+    };
+    angles(6, 1);
+    transpose8(rows);
+    // Transposition exchanges directions 1 and 7, and 3 and 5.
+    angles(2, -1);
     int best = 0, dir = 0;
     for (int i = 0; i < 8; ++i) {
         if (cost[i] > best) {
@@ -868,41 +900,55 @@ inline int cdef_direction(const Px* src, ptrdiff_t stride, int bit_depth, int& v
 inline void cdef_filter(Px* dst, ptrdiff_t stride, const Px* src, ptrdiff_t src_stride, int w, int h, int pri, int sec,
                         int damping, int dir, int bit_depth) {
     const int odd = (pri >> (bit_depth - 8)) & 1;
-    const int16_t taps[3][2] = {{static_cast<int16_t>(odd ? 3 : 4), static_cast<int16_t>(odd ? 3 : 2)}, {2, 1}, {2, 1}};
+    const int16_t near_tap = odd ? 3 : 4, far_tap = odd ? 3 : 2;
     ptrdiff_t offset[3][2];
     for (int k = 0; k < 2; ++k)
         for (int t = 0; t < 3; ++t) {
             const auto& d = tab::cdef_directions[(dir + (t == 1 ? 2 : t == 2 ? -2 : 0)) & 7][k];
             offset[t][k] = d[0] * src_stride + d[1];
         }
-    const int strength[3] = {pri, sec, sec};
-    const int shift[3] = {std::max(0, damping - floor_log2(static_cast<uint32_t>(pri))),
-                          std::max(0, damping - floor_log2(static_cast<uint32_t>(sec))),
-                          std::max(0, damping - floor_log2(static_cast<uint32_t>(sec)))};
-    const I16x8 large = splat(kCdefUnavailable);
-    for (int i = 0; i < h; ++i, dst += stride, src += src_stride) {
-        const I16x8 x = w == 8 ? load<I16x8>(src) : load4(src);
-        I16x8 sum{}, lo = x, hi = x;
-        for (int t = 0; t < 3; ++t) {
-            if (!strength[t]) continue; // the limits cannot matter for such samples
-            const I16x8 thr = splat(strength[t]);
-            for (int k = 0; k < 2; ++k) {
-                I16x8 part{};
-                for (int side = 0; side < 2; ++side) {
-                    const Px* s = side ? src - offset[t][k] : src + offset[t][k];
-                    I16x8 p = w == 8 ? load<I16x8>(s) : load4(s);
-                    p = select(p == large, x, p);
+    const int pri_shift = std::max(0, damping - floor_log2(static_cast<uint32_t>(pri)));
+    const int sec_shift = std::max(0, damping - floor_log2(static_cast<uint32_t>(sec)));
+    // Pack two rows of subsampled chroma together so every lane is used.
+    const auto filter = [&]<int width>() AV1_INLINE_LAMBDA {
+        const auto samples = [&](const Px* s) AV1_INLINE_LAMBDA {
+            if constexpr (width == 8) return load<I16x8>(s);
+            return __builtin_shufflevector(load<I16x4>(s), load<I16x4>(s + src_stride), 0, 1, 2, 3, 4, 5, 6, 7);
+        };
+        for (int i = 0; i < h; i += 8 / width) {
+            const auto* row = src + i * src_stride;
+            const I16x8 x = samples(row);
+            I16x8 sum{}, lo = x, hi = x;
+            const auto pair = [&](ptrdiff_t delta, int strength, int shift) AV1_INLINE_LAMBDA {
+                const auto constrain = [&](I16x8 p) AV1_INLINE_LAMBDA {
+                    p = select(p == splat(kCdefUnavailable), x, p);
                     lo = vmin(lo, p);
                     hi = vmax(hi, p);
-                    const I16x8 diff = p - x, neg = diff >> 15, mag = (diff ^ neg) - neg;
-                    const I16x8 c = vmin(mag, vmax(thr - (mag >> shift[t]), I16x8{}));
-                    part += (c ^ neg) - neg;
-                }
-                sum += part * taps[t][k];
+                    const I16x8 diff = p - x, neg = diff >> 15, mag = vmax(diff, -diff);
+                    const I16x8 v = vmin(mag, vmax(splat(strength) - (mag >> shift), I16x8{}));
+                    return (v ^ neg) - neg;
+                };
+                const auto a = constrain(samples(row + delta));
+                return a + constrain(samples(row - delta));
+            };
+            if (pri) {
+                sum = pair(offset[0][0], pri, pri_shift) * near_tap;
+                sum += pair(offset[0][1], pri, pri_shift) * far_tap;
             }
+            if (sec) {
+                for (int k = 0; k < 2; ++k) {
+                    const auto a = pair(offset[1][k], sec, sec_shift);
+                    sum += (a + pair(offset[2][k], sec, sec_shift)) * static_cast<int16_t>(2 - k);
+                }
+            }
+            const auto out = vclip(x + ((splat(8) + sum + (sum >> 15)) >> 4), lo, hi);
+            store_n(dst + i * stride, out, width);
+            if constexpr (width == 4)
+                store(dst + (i + 1) * stride, __builtin_shufflevector(out, out, 4, 5, 6, 7));
         }
-        store_n(dst, vclip(x + ((splat(8) + sum + (sum >> 15)) >> 4), lo, hi), w);
-    }
+    };
+    if (w == 8) filter.operator()<8>();
+    else filter.operator()<4>();
 }
 
 // ============================================================================

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "media/types.h"
+#include "media/video_workers.h"
 #include "media/video_av1_dsp.h"
 #include "media/video_av1_header.h"
 #include "media/video_av1_rgb.h"
@@ -231,8 +232,10 @@ struct RestorationUnit {
 // ============================================================================
 class Decoder {
 public:
+    VideoWorkers& workers() { return workers_; }
     void reset() {
         have_seq_ = have_frame_ = false;
+        last_shown_ = nullptr;
         for (Picture*& s : slots_) s = nullptr;
     }
 
@@ -241,6 +244,7 @@ public:
     template<class Sink> bool decode(const uint8_t* data, size_t size, Sink&& sink) {
         size_t pos = 0;
         pictures_ = 0;
+        last_shown_ = nullptr;
         while (pos < size) {
             const uint8_t head = data[pos++];
             const int type = (head >> 3) & 15;
@@ -269,7 +273,10 @@ public:
                 have_frame_ = false;
                 return false;
             }
-            if (shown) sink(*shown);
+            if (shown) {
+                last_shown_ = shown;
+                sink(*shown);
+            }
         }
         return true;
     }
@@ -282,6 +289,27 @@ public:
         uint32_t palette_y = 0, palette_uv = 0, intrabc = 0, cfl = 0, filter_intra = 0, directional = 0, smooth = 0,
                  paeth = 0, delta_q = 0, delta_lf = 0, lossless = 0, cdef = 0, wiener = 0, sgrproj = 0, segments = 0,
                  tx_sizes = 0, tx_types = 0, block_sizes = 0, qmatrix = 0, split_tx = 0;
+        void merge(const Usage& u) {
+            palette_y += u.palette_y;
+            palette_uv += u.palette_uv;
+            intrabc += u.intrabc;
+            cfl += u.cfl;
+            filter_intra += u.filter_intra;
+            directional += u.directional;
+            smooth += u.smooth;
+            paeth += u.paeth;
+            delta_q += u.delta_q;
+            delta_lf += u.delta_lf;
+            lossless += u.lossless;
+            wiener += u.wiener;
+            sgrproj += u.sgrproj;
+            qmatrix += u.qmatrix;
+            split_tx += u.split_tx;
+            segments |= u.segments;
+            tx_sizes |= u.tx_sizes;
+            tx_types |= u.tx_types;
+            block_sizes |= u.block_sizes;
+        }
     };
     const Usage& usage() const { return use_; }
 
@@ -353,7 +381,7 @@ private:
     // ------------------------------------------------------------------------
     Picture* new_picture() {
         for (auto& p : pool_) {
-            bool used = p.get() == cur_;
+            bool used = p.get() == last_shown_;
             for (const Picture* s : slots_) used = used || s == p.get();
             if (!used) return p.get();
         }
@@ -373,7 +401,6 @@ private:
     }
 
     void start_frame() {
-        cur_ = nullptr;
         cur_ = new_picture();
         Picture& p = *cur_;
         p.width = static_cast<int>(hdr_.upscaled_width);
@@ -387,17 +414,25 @@ private:
         p.showable = hdr_.showable;
         p.grain = hdr_.grain;
         planes_ = seq_.planes();
-        // Blocks can reach beyond the frame by nearly a superblock
-        const int w = (hdr_.mi_cols * 4 + 127) & ~127, h = (hdr_.mi_rows * 4 + 127) & ~127;
-        for (int i = 0; i < 3; ++i) {
-            if (i < planes_) p.planes[i].allocate(i ? w >> p.ss_x : w, i ? h >> p.ss_y : h);
-            else p.planes[i] = Plane{};
-        }
-
         max_px_ = (1 << p.bit_depth) - 1;
+        // Blocks can reach beyond the frame by nearly a superblock.
+        const int w = (hdr_.mi_cols * 4 + 127) & ~127, h = (hdr_.mi_rows * 4 + 127) & ~127;
         mi_stride_ = w / 4;
-        mi_.assign(static_cast<size_t>(mi_stride_) * static_cast<size_t>(h / 4), ModeInfo{});
-        for (int c = 0; c < 2; ++c) lf_tx_size_[c].assign(c && seq_.mono ? 0 : mi_.size(), TX_4X4);
+        const size_t cells = size_t(mi_stride_) * size_t(h / 4);
+        // Keep small clips and single-tile stills free of thread startup costs.
+        if ((!hdr_.intra() || hdr_.tile_cols() * hdr_.tile_rows() > 1) && p.width * p.height >= 64000)
+            workers_.start();
+        // Prepare the picture and mode map before any tile can use them.
+        workers_.run_jobs(3, [&](int, int task) {
+            if (task == 0) p.planes[0].allocate(w, h);
+            else if (task == 1) {
+                for (int c = 1; c < 3; ++c) {
+                    if (c < planes_) p.planes[c].allocate(w >> p.ss_x, h >> p.ss_y);
+                    else p.planes[c] = Plane{};
+                }
+                for (int c = 0; c < 2; ++c) lf_tx_size_[c].assign(c && seq_.mono ? 0 : cells, TX_4X4);
+            } else mi_.assign(cells, ModeInfo{});
+        });
         cdef_cols_ = w / 64;
         cdef_idx_.assign(static_cast<size_t>(cdef_cols_) * static_cast<size_t>(h / 64), -1);
         for (int i = 0; i < 3; ++i) {
@@ -420,6 +455,37 @@ private:
         return std::max((size + (1 << (hdr_.lr_size_log2[plane] - 1))) >> hdr_.lr_size_log2[plane], 1);
     }
 
+    struct Tile { const uint8_t* data; size_t size; int index; };
+
+    // Each concurrent tile owns its entropy decoder, block scratch and above
+    // contexts. Only the frame owner allocates the maps and sample planes.
+    // Workers access disjoint superblock rectangles until the filter barrier.
+    void bind_tile(Decoder& frame) {
+        frame_ = &frame;
+        seq_ = frame.seq_;
+        hdr_ = frame.hdr_;
+        cur_ = frame.cur_;
+        std::copy_n(frame.slots_, 8, slots_);
+        mi_stride_ = frame.mi_stride_;
+        cdef_cols_ = frame.cdef_cols_;
+        max_px_ = frame.max_px_;
+        planes_ = frame.planes_;
+        for (int p = 0; p < 3; ++p) {
+            unit_cols_[p] = frame.unit_cols_[p];
+            unit_rows_[p] = frame.unit_rows_[p];
+            above_level_[p].resize(mi_stride_);
+            above_dc_[p].resize(mi_stride_);
+        }
+        if (hdr_.screen_content)
+            for (auto& c : above_palette_) c.resize(size_t(mi_stride_) * 8);
+        use_ = Usage{};
+    }
+
+    bool decode_one_tile(int t, Tile tile) {
+        const int cols = hdr_.tile_cols();
+        return decode_tile(tile.data, tile.size, t / cols, t % cols);
+    }
+
     // Section 5.11.1
     bool decode_tile_group(const uint8_t* data, size_t size, const Picture*& shown) {
         const int cols = hdr_.tile_cols(), count = cols * hdr_.tile_rows();
@@ -433,6 +499,7 @@ private:
         if (br.overrun() || first != next_tile_ || last < first || last >= count) return false;
         br.byte_align();
         size_t pos = br.byte_pos();
+        tiles_.resize(last - first + 1);
         for (int t = first; t <= last; ++t) {
             size_t tile_size = size - pos;
             if (t != last) {
@@ -443,8 +510,33 @@ private:
                 if (v >= size - pos) return false;
                 tile_size = v + 1;
             }
-            if (!tile_size || !decode_tile(data + pos, tile_size, t / cols, t % cols)) return false;
+            if (!tile_size) return false;
+            tiles_[t - first] = {data + pos, tile_size, t};
             pos += tile_size;
+        }
+        if (first == last) {
+            if (!decode_one_tile(first, tiles_[0])) return false;
+        } else {
+            // Larger payloads usually take longer. Start them first so the
+            // busiest worker has less work left at the frame barrier.
+            if (last - first + 1 > VideoWorkers::kMax)
+                std::sort(tiles_.begin(), tiles_.end(), [](const Tile& a, const Tile& b) { return a.size > b.size; });
+            bool failed[VideoWorkers::kMax] = {};
+            workers_.run_jobs(last - first + 1, [&](int i, int j) {
+                if (failed[i]) return;
+                Decoder* tile = this;
+                if (i) {
+                    auto& local = tile_decoders_[i - 1];
+                    if (!local) local = std::make_unique<Decoder>();
+                    tile = local.get();
+                    if (j == i) tile->bind_tile(*this);
+                }
+                const auto& job = tiles_[j];
+                failed[i] = !tile->decode_one_tile(job.index, job);
+            });
+            for (bool error : failed) if (error) return false;
+            for (int i = 0; i < std::min(VideoWorkers::kMax - 1, last - first); ++i)
+                if (tile_decoders_[i]) use_.merge(tile_decoders_[i]->use_);
         }
         next_tile_ = last + 1;
         if (next_tile_ == count) finish_frame(shown);
@@ -477,7 +569,7 @@ private:
     // ------------------------------------------------------------------------
     // Tiles and partitions
     // ------------------------------------------------------------------------
-    ModeInfo& mode_info(int row, int col) { return mi_[static_cast<size_t>(row) * static_cast<size_t>(mi_stride_) + static_cast<size_t>(col)]; }
+    ModeInfo& mode_info(int row, int col) { return frame_->mi_[static_cast<size_t>(row) * static_cast<size_t>(mi_stride_) + static_cast<size_t>(col)]; }
     bool is_inside(int row, int col) const { return col >= col_start_ && col < col_end_ && row >= row_start_ && row < row_end_; }
 
     bool decode_tile(const uint8_t* data, size_t size, int tile_row, int tile_col) {
@@ -742,7 +834,7 @@ private:
         if (b.skip || hdr_.coded_lossless || !seq_.cdef || hdr_.intrabc) return;
         const int row = b.row >> 4, col = b.col >> 4;
         const auto at = [&](int r, int c) -> int8_t& {
-            return cdef_idx_[static_cast<size_t>(r) * static_cast<size_t>(cdef_cols_) + static_cast<size_t>(c)];
+            return frame_->cdef_idx_[static_cast<size_t>(r) * static_cast<size_t>(cdef_cols_) + static_cast<size_t>(c)];
         };
         if (at(row, col) != -1) return;
         const int8_t v = static_cast<int8_t>(sd_.literal(hdr_.cdef_bits));
@@ -1179,7 +1271,7 @@ private:
         }
         if (!b.skip && !read_coefficients(b, p, tx, px4, py4, dst, plane.stride)) return false;
         for (int i = 0; i < h4; ++i) {
-            std::memset(lf_tx_size_[p > 0].data() + static_cast<size_t>(py4 + i) * static_cast<size_t>(mi_stride_) + px4, tx, static_cast<size_t>(w4));
+            std::memset(frame_->lf_tx_size_[p > 0].data() + static_cast<size_t>(py4 + i) * static_cast<size_t>(mi_stride_) + px4, tx, static_cast<size_t>(w4));
             std::memset(&decoded_[p][sub_y + i + 1][sub_x + 1], 1, static_cast<size_t>(w4));
         }
         return true;
@@ -1192,7 +1284,7 @@ private:
                        int mode, int log2w, int log2h) {
         const int w = 1 << log2w, h = 1 << log2h, bd = seq_.bit_depth, max = max_px_;
         const int sx = p ? seq_.ss_x : 0, sy = p ? seq_.ss_y : 0;
-        const int end_x = (hdr_.mi_cols * 4) >> sx, end_y = (hdr_.mi_rows * 4) >> sy;
+        const int end_x = (col_end_ * 4) >> sx, end_y = (row_end_ * 4) >> sy;
         const ptrdiff_t stride = cur_->planes[p].stride;
         Px* dst = cur_->planes[p].at(x, y);
 
@@ -1522,7 +1614,7 @@ private:
         const int down = r.tx == TX_64X64 || r.tx == TX_32X64 || r.tx == TX_64X32 ? 2
                          : r.tx == TX_32X32 || r.tx == TX_16X32 || r.tx == TX_32X16 || r.tx == TX_16X64 || r.tx == TX_64X16;
         const bool matrix = hdr_.qmatrix && r.type < IDTX && hdr_.qm_level[r.plane] < 15 && !r.lossless;
-        const uint8_t* qm = matrix ? qmatrix_[r.plane][r.tx].data() : nullptr;
+        const uint8_t* qm = matrix ? frame_->qmatrix_[r.plane][r.tx].data() : nullptr;
         use_.qmatrix += matrix;
         const int* quant = quant_[r.segment][r.plane];
         int max_row = 0, max_col = 0, sum = 0;
@@ -1569,7 +1661,7 @@ private:
             const auto row_at = [&](int v) { return std::min(unit_rows_[p], (v * (4 >> sy) + unit - 1) / unit); };
             const auto col_at = [&](int v) { return std::min(unit_cols_[p], (v * num + den - 1) / den); };
             for (int y = row_at(r); y < row_at(r + size4); ++y)
-                for (int x = col_at(c); x < col_at(c + size4); ++x) read_restoration_unit(p, units_[p][static_cast<size_t>(y * unit_cols_[p] + x)]);
+                for (int x = col_at(c); x < col_at(c + size4); ++x) read_restoration_unit(p, frame_->units_[p][static_cast<size_t>(y * unit_cols_[p] + x)]);
         }
     }
 
@@ -1633,9 +1725,16 @@ private:
         Plane* deblocked = pic.planes;
         Plane* filtered = pic.planes;
         if (cdef) {
-            for (int p = 0; p < planes_; ++p) cdef_[p] = pic.planes[p];
-            apply_cdef();
-            filtered = cdef_;
+            for (int p = 0; p < planes_; ++p) {
+                const Plane& src = pic.planes[p];
+                Plane& dst = cdef_[p];
+                dst.width = src.width;
+                dst.height = src.height;
+                dst.stride = src.stride;
+                dst.data.resize(src.data.size());
+            }
+            apply_cdef(restore);
+            if (restore) filtered = cdef_;
         }
         if (hdr_.width != hdr_.upscaled_width) {
             if (restore && cdef) upscale(deblocked);
@@ -1645,7 +1744,7 @@ private:
             if (hdr_.lr_type[p] != RESTORE_NONE) {
                 restore_plane(p, deblocked[p], filtered[p], restored_);
                 std::swap(pic.planes[p], restored_);
-            } else if (cdef) {
+            } else if (filtered == cdef_) {
                 std::swap(pic.planes[p], cdef_[p]);
             }
         }
@@ -1662,12 +1761,16 @@ private:
 
     // Sections 7.14.2 and 7.14.3. Returns the taps, 0 is no edge. All blocks are intra ones here, and have edges at
     // every transform; skipped inter blocks would have them only at the edges of the block.
-    int find_edge(int p, bool vertical, int row, int col, int& level) {
+    int find_edge(int p, bool vertical, int row, int col, int& level, int& next) {
         const int sx = p ? seq_.ss_x : 0, sy = p ? seq_.ss_y : 0;
         const auto& log2 = vertical ? tab::tx_w_log2 : tab::tx_h_log2;
         const uint8_t* tx = lf_tx_size_[p > 0].data() + static_cast<size_t>(row >> sy) * static_cast<size_t>(mi_stride_) + (col >> sx);
         const int size = log2[*tx], pos = (vertical ? col >> sx : row >> sy) * 4;
-        if (pos & ((1 << size) - 1)) return 0;
+        // Transforms are aligned to their size. Advance to the first
+        // boundary in either half of the eight-sample filter.
+        const int mask = (1 << size) - 1;
+        next = std::min(next, ((pos | mask) + 1) >> 2);
+        if (pos & mask) return 0;
         const int prev = log2[vertical ? tx[-1] : tx[-mi_stride_]], i = p ? p + 1 : vertical ? 0 : 1;
         level = filter_level(mode_info(row | sy, col | sx), i);
         if (!level) level = filter_level(vertical ? mode_info(row | sy, (col | sx) - (1 << sx)) : mode_info((row | sy) - (1 << sy), col | sx), i);
@@ -1692,21 +1795,30 @@ private:
             else filter_edge_samples<14>(s, stride, vertical, count, e, bd);
         };
         const int cols = static_cast<int>((hdr_.width + 3) / 4), rows = static_cast<int>((hdr_.height + 3) / 4);
-        for (int p = 0; p < planes_; ++p) {
-            if (p && !hdr_.lf_level[p + 1]) continue;
-            const int sx = p ? seq_.ss_x : 0, sy = p ? seq_.ss_y : 0;
-            Plane& plane = cur_->planes[p];
-            // Two neighbours along an edge are filtered at once if they have the same length
-            for (int band = 0; band < rows; band += 16) {
-                const int end = std::min(rows, band + 16);
-                for (const bool vertical : {true, false}) {
-                    const int step_r = (vertical ? 2 : 1) << sy, step_c = (vertical ? 1 : 2) << sx;
-                    for (int r = band; r < end; r += step_r) {
-                        if (!vertical && !r) continue;
-                        for (int c = vertical ? 1 << sx : 0; c < cols; c += step_c) {
-                            const int r2 = vertical ? r + (1 << sy) : r, c2 = vertical ? c : c + (1 << sx);
+        // Vertical edges only touch their own rows. Once they are complete,
+        // horizontal edges can be filtered independently in column bands.
+        const auto pass = [&](bool vertical) {
+            workers_.run([&](int index, int count) {
+                const int bands = ((vertical ? rows : cols) + 15) / 16;
+                const int first = 16 * (bands * index / count), last = 16 * (bands * (index + 1) / count);
+                for (int p = 0; p < planes_; ++p) {
+                    if (p && !hdr_.lf_level[p + 1]) continue;
+                    const int sx = p ? seq_.ss_x : 0, sy = p ? seq_.ss_y : 0;
+                    Plane& plane = cur_->planes[p];
+                    const int limit = std::min(last, vertical ? rows : cols);
+                    const int across = vertical ? cols : rows;
+                    const int along_shift = vertical ? sy : sx, across_shift = vertical ? sx : sy;
+                    for (int line = first; line < limit; line += 2 << along_shift) {
+                        const int second = line + (1 << along_shift);
+                        for (int pos = 1; (pos << across_shift) < across;) {
+                            const int offset = pos << across_shift;
+                            const int r = vertical ? line : offset, c = vertical ? offset : line;
+                            const int r2 = vertical ? second : r, c2 = vertical ? c : second;
                             int a = 0, b = 0;
-                            const int ta = find_edge(p, vertical, r, c, a), tb = r2 < end && c2 < cols ? find_edge(p, vertical, r2, c2, b) : 0;
+                            int next = across;
+                            const int ta = find_edge(p, vertical, r, c, a, next);
+                            const int tb = second < limit ? find_edge(p, vertical, r2, c2, b, next) : 0;
+                            pos = next;
                             if (!ta && !tb) continue;
                             Px *s = plane.at((c >> sx) * 4, (r >> sy) * 4), *t = plane.at((c2 >> sx) * 4, (r2 >> sy) * 4);
                             if (ta == tb) {
@@ -1718,12 +1830,18 @@ private:
                         }
                     }
                 }
-            }
-        }
+            });
+        };
+        pass(true);
+        pass(false);
     }
 
-    // Section 7.15, from the planes of the picture to cdef_
-    void apply_cdef() {
+    // Section 7.15. Restoration needs the unfiltered picture too.
+    // Otherwise commit just the filtered blocks after all input reads.
+    struct CdefBlock { int plane, x, y; };
+    std::vector<CdefBlock> changes_[VideoWorkers::kMax];
+
+    void apply_cdef(bool restore) {
         const int w = hdr_.mi_cols * 4, h = hdr_.mi_rows * 4, bd = seq_.bit_depth;
         for (int p = 0; p < planes_; ++p) {
             Plane& s = cur_->planes[p];
@@ -1736,33 +1854,75 @@ private:
                 }
             }
         }
-        for (int r = 0; r < hdr_.mi_rows; r += 2) {
-            for (int c = 0; c < hdr_.mi_cols; c += 2) {
-                const int idx = cdef_idx_[static_cast<size_t>(r >> 4) * static_cast<size_t>(cdef_cols_) + static_cast<size_t>(c >> 4)];
-                if (idx < 0) continue;
-                const ModeInfo *m = &mode_info(r, c), *n = m + mi_stride_;
-                if (m[0].skip && m[1].skip && n[0].skip && n[1].skip) continue;
-                const uint8_t *luma = hdr_.cdef_strength[0][idx], *chroma = hdr_.cdef_strength[1][idx];
-                int dir = 0, var = 0;
-                if (luma[0] || chroma[0]) dir = cdef_direction(cur_->planes[0].at(c * 4, r * 4), cur_->planes[0].stride, bd, var);
+        uint32_t totals[VideoWorkers::kMax] = {};
+        workers_.run([&](int index, int count) {
+            const int first = 2 * ((hdr_.mi_rows / 2) * index / count);
+            const int end = 2 * ((hdr_.mi_rows / 2) * (index + 1) / count);
+            auto& changes = changes_[index];
+            changes.clear();
+            // Preserve skipped blocks if a separate output is needed.
+            if (restore) {
                 for (int p = 0; p < planes_; ++p) {
-                    const uint8_t* strength = p ? chroma : luma;
-                    const int sx = p ? seq_.ss_x : 0, sy = p ? seq_.ss_y : 0;
-                    int pri = strength[0] << (bd - 8);
-                    const int sec = strength[1] << (bd - 8);
-                    const int d = !pri ? 0 : p ? tab::cdef_uv_dir[sx][sy][dir] : dir;
-                    if (!p) pri = var ? (pri * (4 + std::min(floor_log2(static_cast<uint32_t>(var >> 6)), 12)) + 8) >> 4 : 0;
-                    if (!pri && !sec) continue;
-                    const int x = (c * 4) >> sx, y = (r * 4) >> sy;
-                    cdef_filter(cdef_[p].at(x, y), cdef_[p].stride, cur_->planes[p].at(x, y), cur_->planes[p].stride, 8 >> sx, 8 >> sy, pri, sec,
-                                hdr_.cdef_damping + bd - 8 - (p > 0), d, bd);
-                    ++use_.cdef;
+                    const int pw = p ? w >> seq_.ss_x : w, sy = p ? seq_.ss_y : 0;
+                    for (int y = (first * 4) >> sy; y < (end * 4) >> sy; ++y) {
+                        Px* out = cdef_[p].at(0, y);
+                        std::memcpy(out, cur_->planes[p].at(0, y), size_t(pw) * sizeof(Px));
+                        std::fill_n(out + pw, 8, Px{});
+                    }
                 }
             }
-        }
+            uint32_t filtered = 0;
+            for (int r = first; r < end; r += 2) {
+                for (int c = 0; c < hdr_.mi_cols; c += 2) {
+                    const int idx = cdef_idx_[static_cast<size_t>(r >> 4) * static_cast<size_t>(cdef_cols_) + static_cast<size_t>(c >> 4)];
+                    if (idx < 0) continue;
+                    const ModeInfo *m = &mode_info(r, c), *n = m + mi_stride_;
+                    if (m[0].skip && m[1].skip && n[0].skip && n[1].skip) continue;
+                    const uint8_t *luma = hdr_.cdef_strength[0][idx], *chroma = hdr_.cdef_strength[1][idx];
+                    int dir = 0, var = 0;
+                    if (luma[0] || chroma[0]) dir = cdef_direction(cur_->planes[0].at(c * 4, r * 4), cur_->planes[0].stride, bd, var);
+                    for (int p = 0; p < planes_; ++p) {
+                        const uint8_t* strength = p ? chroma : luma;
+                        const int sx = p ? seq_.ss_x : 0, sy = p ? seq_.ss_y : 0;
+                        int pri = strength[0] << (bd - 8);
+                        const int sec = strength[1] << (bd - 8);
+                        const int d = !pri ? 0 : p ? tab::cdef_uv_dir[sx][sy][dir] : dir;
+                        if (!p) pri = var ? (pri * (4 + std::min(floor_log2(static_cast<uint32_t>(var >> 6)), 12)) + 8) >> 4 : 0;
+                        if (!pri && !sec) continue;
+                        const int x = (c * 4) >> sx, y = (r * 4) >> sy;
+                        cdef_filter(cdef_[p].at(x, y), cdef_[p].stride, cur_->planes[p].at(x, y), cur_->planes[p].stride, 8 >> sx, 8 >> sy, pri, sec,
+                                    hdr_.cdef_damping + bd - 8 - (p > 0), d, bd);
+                        if (!restore) changes.push_back({p, x, y});
+                        ++filtered;
+                    }
+                }
+            }
+            totals[index] = filtered;
+        });
+        for (uint32_t n : totals) use_.cdef += n;
+        if (restore) return;
+        workers_.run([&](int index, int count) {
+            for (const auto& b : changes_[index]) {
+                const int p = b.plane;
+                const int sx = p ? seq_.ss_x : 0, sy = p ? seq_.ss_y : 0;
+                for (int y = b.y; y < b.y + (8 >> sy); ++y) {
+                    Px* dst = cur_->planes[p].at(b.x, y);
+                    const Px* src = cdef_[p].at(b.x, y);
+                    if (sx) store4(dst, load4(src));
+                    else store(dst, load<I16x8>(src));
+                }
+            }
+            // Keep the unavailable markers out of vector tails on RGB conversion.
+            for (int p = 0; p < planes_; ++p) {
+                const int pw = p ? w >> seq_.ss_x : w, ph = p ? h >> seq_.ss_y : h;
+                for (int y = ph * index / count; y < ph * (index + 1) / count; ++y) {
+                    Px* tail = cur_->planes[p].at(pw, y);
+                    tail[0] = tail[1] = 0;
+                }
+            }
+        });
     }
 
-    // Section 7.16
     void upscale(Plane* planes) {
         for (int p = 0; p < planes_; ++p) {
             const int sx = p ? seq_.ss_x : 0, sy = p ? seq_.ss_y : 0;
@@ -1822,6 +1982,7 @@ private:
     std::vector<std::unique_ptr<Picture>> pool_;
     Picture* slots_[8] = {};
     Picture* cur_ = nullptr;
+    const Picture* last_shown_ = nullptr; // keep the output alive through trailing hidden pictures
     Picture grain_picture_;
     Plane cdef_[3], upscaled_, restored_;
 
@@ -1837,6 +1998,11 @@ private:
     std::vector<uint8_t> above_level_[3], above_dc_[3];
     std::vector<uint16_t> above_palette_[2];
     Usage use_;
+
+    VideoWorkers workers_;
+    Decoder* frame_ = this;
+    std::unique_ptr<Decoder> tile_decoders_[VideoWorkers::kMax - 1];
+    std::vector<Tile> tiles_;
 
     // Of the tile
     SymbolDecoder sd_;
@@ -1881,35 +2047,56 @@ public:
 
     void reset() override { decoder_.reset(); }
 
-    // Returns the last picture that the packet shows
+    // Borrow the last displayed picture until the next decode or reset.
+    // Consumers that accept native planes can skip RGB conversion altogether.
+    using Picture = av1_detail::Picture;
+    // A valid packet may update the decoder without displaying anything.
+    bool decode_native(const Packet& pkt, const Picture*& shown) {
+        shown = nullptr;
+        const Picture* last = nullptr;
+        if (!decoder_.decode(pkt.data.data(), pkt.data.size(), [&](const Picture& p) { last = &p; })) return false;
+        shown = last;
+        return true;
+    }
+
     bool decode(const Packet& pkt, VideoFrame& out) override {
-        bool shown = false;
-        decoder_.decode(pkt.data.data(), pkt.data.size(), [&](const av1_detail::Picture& p) {
-            convert(p, out);
-            out.pts_us = pkt.pts_us;
-            out.duration_us = pkt.duration_us;
-            shown = true;
-        });
-        return shown && out.valid();
+        const Picture* p;
+        if (!decode_native(pkt, p) || !p) return false;
+        out.pts_us = pkt.pts_us;
+        out.duration_us = pkt.duration_us;
+        out.width = static_cast<uint32_t>(p->width);
+        out.height = static_cast<uint32_t>(p->height);
+        out.format = PixelFormat::Rgba8;
+        out.rgba.resize(static_cast<size_t>(p->width) * static_cast<size_t>(p->height) * 4);
+        convert_rgba(*p, out.rgba.data(), 4 * p->width);
+        return out.valid();
     }
 
     const av1_detail::Decoder& decoder() const { return decoder_; }
 
+    // The caller supplies at least width * 4 writable bytes per row.
+    void convert_rgba(const Picture& p, uint8_t* pixels, ptrdiff_t stride) {
+        convert(p, {pixels, stride, nullptr});
+    }
+
+    void convert_bgra(const Picture& p, uint8_t* const* rows) {
+        convert(p, {nullptr, 0, rows});
+    }
+
 private:
-    void convert(const av1_detail::Picture& p, VideoFrame& out) const {
+    void convert(const Picture& p, av1_detail::RgbTarget target) {
         const av1_detail::ColorInfo& c = has_container_color_ && container_color_.matrix != 2 ? container_color_ : p.color;
         av1_detail::RgbSource s{{}, {}, p.width, p.height, p.bit_depth, p.ss_x, p.ss_y, p.mono};
         for (int i = 0; i < p.plane_count(); ++i) {
             s.plane[i] = p.planes[i].at(0, 0);
             s.stride[i] = p.planes[i].stride;
         }
-        // GBR needs all samples of the chroma planes
+        // GBR needs all samples of the chroma planes.
         const int matrix = c.matrix == 0 && (p.ss_x || p.ss_y) ? 2 : c.matrix;
-        out.width = static_cast<uint32_t>(p.width);
-        out.height = static_cast<uint32_t>(p.height);
-        out.format = PixelFormat::Rgba8;
-        out.rgba.resize(static_cast<size_t>(p.width) * static_cast<size_t>(p.height) * 4);
-        av1_detail::convert_to_rgba(s, av1_detail::RgbMatrix(c.primaries, matrix, c.full_range, p.bit_depth, p.mono), out.rgba.data());
+        const av1_detail::RgbMatrix m(c.primaries, matrix, c.full_range, p.bit_depth, p.mono);
+        decoder_.workers().run([&](int i, int n) {
+            av1_detail::convert_rows(s, m, target, p.height * i / n, p.height * (i + 1) / n);
+        });
     }
 
     av1_detail::Decoder decoder_;

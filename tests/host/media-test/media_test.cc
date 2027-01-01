@@ -1,7 +1,8 @@
 // Host unit test suite for krnl/lib/media (image, demux, audio, video, pipeline)
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "media/video_queue.h"
 #include "media/media.h"
 #include "media/codec_mux.h"
 #include "common/pcm_convert.h"
@@ -747,6 +748,37 @@ void test_h264_video_decoder() {
     CHECK(f2.rgba == f1.rgba); // P-frame MC matches reference frame!
 }
 
+void test_video_queue() {
+    using Result = media::VideoQueue::Result;
+    media::VideoQueue queue;
+    auto run = [&](int depth, int prefill, int total, Result end, int reject = -1) {
+        int slots[5] = {};
+        int produced = 0, shown = 0;
+        bool ordered = true;
+        const bool ok = queue.play(depth, prefill, [&](int i) {
+            if (produced == total) return end;
+            slots[i] = ++produced;
+            return Result::Frame;
+        }, [&](int i) {
+            if (shown == reject) return false;
+            ++shown;
+            if (slots[i] != shown) ordered = false;
+            return true;
+        });
+        CHECK(ok == (reject < 0 && end == Result::End));
+        CHECK(ordered && shown == (reject < 0 ? total : reject));
+        CHECK(produced >= shown && produced <= shown + depth);
+    };
+    run(1, 1, 8, Result::End);
+    run(2, 1, 257, Result::End);
+    run(5, 5, 0, Result::End);
+    run(5, 5, 2, Result::End);
+    run(5, 5, 3, Result::Error);
+    run(5, 5, 1024, Result::End, 0);
+    run(5, 5, 1024, Result::End, 37);
+    run(5, 5, 1024, Result::End);
+}
+
 void test_vp9_and_av1_video_decoders() {
     struct BitW {
         std::vector<uint8_t> out;
@@ -841,6 +873,35 @@ void test_vp9_and_av1_video_decoders() {
         av1_ok = av1_ok && px[red ? 0 : 2] >= 253 && px[1] <= 1 && px[red ? 2 : 0] <= 1 && px[3] == 255;
     }
     CHECK(av1_ok);
+
+    // A display may supply non-contiguous rows. Reverse them and guard
+    // the gaps to catch both channel order and row addressing errors.
+    {
+        auto native = std::make_unique<media::Av1VideoDecoder>();
+        CHECK(native->open(av1st));
+        const media::Av1VideoDecoder::Picture* picture = nullptr;
+        media::Packet delimiter;
+        delimiter.data = {0x12, 0};
+        CHECK(native->decode_native(delimiter, picture) && !picture);
+        CHECK(native->decode_native(av1pk, picture));
+        CHECK(picture && picture->width == 16 && picture->height == 16);
+        if (picture && picture->width == 16 && picture->height == 16) {
+            uint8_t storage[16][69], *rows[16];
+            std::memset(storage, 0xac, sizeof(storage));
+            for (int y = 0; y < 16; ++y) rows[y] = storage[15 - y];
+            native->convert_bgra(*picture, rows);
+            bool ok = true;
+            for (int y = 0; y < 16; ++y) {
+                for (int i = 0; i < 64; ++i)
+                    ok &= rows[y][i] == av1f.rgba[64 * y + ((i & 1) ? i : i ^ 2)];
+                for (int i = 64; i < 69; ++i) ok &= rows[y][i] == 0xac;
+            }
+            CHECK(ok);
+        }
+        media::Packet damaged = av1pk;
+        damaged.data.push_back(0x80); // forbidden bit after a complete picture
+        CHECK(!native->decode_native(damaged, picture) && !picture);
+    }
     for (size_t n = 0; n < 24; ++n) { // without the sequence header, or a part of the frame header
         auto cut = media::create_video_decoder(av1st);
         av1pk.data.assign(kStill, kStill + n);
@@ -1422,6 +1483,7 @@ int main() {
     test_postproc_filters();
     test_aac_and_opus_decoders();
     test_h264_video_decoder();
+    test_video_queue();
     test_vp9_and_av1_video_decoders();
     test_capture_encode_mux_rtmp_webrtc();
     test_audio_codec_mux();

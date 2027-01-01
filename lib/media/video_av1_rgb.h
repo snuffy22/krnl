@@ -1,5 +1,5 @@
 // Conversion of decoded AV1 pictures to RGBA with 8 bits (matrix coefficients of ITU-T H.273)
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
@@ -76,30 +76,15 @@ struct RgbMatrix {
     }
 };
 
-// A row of a subsampled plane at full resolution with 12 bits; the weights are 3/4 and 1/4 in each direction
-inline void upsample_row(int16_t* out, const Px* near, const Px* far, int width, int ss_x, int bit_depth, std::vector<int16_t>& tmp) {
-    const int cw = (width + ss_x) >> ss_x, down = bit_depth - 8;
-    int16_t* t = tmp.data() + 8;
-    for (int x = 0; x < cw; x += 8) {
+// Vertical 3:1 interpolation. Keep one chroma row at its native width,
+// with a duplicate on either end for horizontal interpolation.
+inline void chroma_row(int16_t* row, const Px* near, const Px* far, int width) {
+    for (int x = 0; x < width; x += 8) {
         const I16x8 a = load<I16x8>(near + x);
-        store(t + x, a + a + a + load<I16x8>(far + x));
+        store(row + x, a + a + a + load<I16x8>(far + x));
     }
-    const I16x8 round = splat(down ? 1 << (down - 1) : 0);
-    const auto shift = [&](U16x8 v) __attribute__((always_inline)) {
-        return reinterpret_cast<I16x8>((v + reinterpret_cast<U16x8>(round)) >> down);
-    };
-    if (!ss_x) {
-        for (int x = 0; x < width; x += 8) store(out + x, shift(load<U16x8>(t + x) << 2));
-        return;
-    }
-    t[-1] = t[0];
-    t[cw] = t[cw - 1];
-    for (int x = 0; x < cw; x += 8) {
-        const U16x8 v = load<U16x8>(t + x), three = v + v + v;
-        const I16x8 even = shift(three + load<U16x8>(t + x - 1)), odd = shift(three + load<U16x8>(t + x + 1));
-        store(out + 2 * x, zip_lo(even, odd));
-        store(out + 2 * x + 8, zip_hi(even, odd));
-    }
+    row[-1] = row[0];
+    row[width] = row[width - 1];
 }
 
 struct RgbSource {
@@ -109,12 +94,44 @@ struct RgbSource {
     bool mono;
 };
 
-// The planes need 8 readable samples behind each row
-inline void convert_to_rgba(const RgbSource& s, const RgbMatrix& m, uint8_t* out) {
+// Linear RGBA for the media API or separate little-endian XRGB rows
+// for display uploads. Rows can be split across command buffers.
+struct RgbTarget {
+    uint8_t* rgba;
+    ptrdiff_t stride;
+    uint8_t* const* bgra_rows;
+};
+
+template<bool Yuv>
+inline void rgb_rows(const RgbSource& s, const RgbMatrix& m, RgbTarget target, int first, int end) {
     const int w = s.width, up = 12 - s.bit_depth;
-    const size_t room = static_cast<size_t>(w) + 32;
-    std::vector<int16_t> chroma[2], tmp(room);
-    for (auto& c : chroma) c.assign(room, 0);
+    const bool bgra = target.bgra_rows != nullptr;
+    const int cw = (w + s.ss_x) >> s.ss_x;
+    const size_t room = static_cast<size_t>(cw) + 32;
+    std::vector<int16_t> rows(2 * room);
+    int16_t* const urow = rows.data() + 8;
+    int16_t* const vrow = urow + room;
+    const int down = s.bit_depth - 8;
+    const auto round = reinterpret_cast<U16x8>(splat(down ? 1 << (down - 1) : 0));
+    const auto chroma = [&](const int16_t* row, int x) __attribute__((always_inline)) {
+        U16x8 v;
+        if (s.ss_x) {
+            // Four chroma samples supply eight output pixels. Interpolate
+            // just before conversion so no full-width scratch row is needed.
+            const auto c = load<U16x8>(row + x / 2 - 1);
+            const auto mid = __builtin_shufflevector(c, c, 1, 1, 2, 2, 3, 3, 4, 4);
+            v = mid + mid + mid + __builtin_shufflevector(c, c, 0, 2, 1, 3, 2, 4, 3, 5);
+        } else v = load<U16x8>(row + x) << 2;
+        return reinterpret_cast<I16x8>((v + round) >> down);
+    };
+    const I16x8 yo = splat(m.offset[0]), uo = splat(m.offset[1]), vo = splat(m.offset[2]), full = splat(255);
+    const auto pixel_pair = [](I16x8 a, I16x8 b) {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        return (a << 8) | b;
+#else
+        return a | (b << 8);
+#endif
+    };
     const auto pair = [](int a, int b) { return I16x8{int16_t(a), int16_t(b), int16_t(a), int16_t(b), int16_t(a), int16_t(b), int16_t(a), int16_t(b)}; };
     I16x8 yu[3], v1[3];
     // The second pair holds the factor of V and half of the rounding
@@ -122,30 +139,74 @@ inline void convert_to_rgba(const RgbSource& s, const RgbMatrix& m, uint8_t* out
         yu[c] = pair(m.factor[c][0], m.factor[c][1]);
         v1[c] = pair(m.factor[c][2], 1 << 14);
     }
-    const I16x8 yo = splat(m.offset[0]), uo = splat(m.offset[1]), vo = splat(m.offset[2]), four = splat(4), zero{}, full = splat(255);
-    for (int y = 0; y < s.height; ++y, out += static_cast<size_t>(w) * 4) {
+    const int cy = m.factor[1][0], crv = m.factor[0][2], cgu = m.factor[1][1], cgv = m.factor[1][2], cbu = m.factor[2][1];
+    for (int y = first; y < end; ++y) {
         const Px* luma = s.plane[0] + y * s.stride[0];
         if (!s.mono) {
+            const int ch = (s.height + s.ss_y) >> s.ss_y, near = y >> s.ss_y;
+            const int far = s.ss_y ? std::clamp(near + (y & 1 ? 1 : -1), 0, ch - 1) : near;
             for (int p = 1; p < 3; ++p) {
-                const int ch = (s.height + s.ss_y) >> s.ss_y, near = y >> s.ss_y;
-                const int far = s.ss_y ? std::clamp(near + (y & 1 ? 1 : -1), 0, ch - 1) : near;
-                upsample_row(chroma[p - 1].data(), s.plane[p] + near * s.stride[p], s.plane[p] + far * s.stride[p], w, s.ss_x, s.bit_depth, tmp);
+                chroma_row(p == 1 ? urow : vrow, s.plane[p] + near * s.stride[p], s.plane[p] + far * s.stride[p], cw);
             }
         }
+        uint8_t* dst = bgra ? target.bgra_rows[y] : target.rgba + y * target.stride;
         for (int x = 0; x < w; x += 8) {
             const I16x8 yy = (load<I16x8>(luma + x) << up) - yo;
-            const I16x8 u = load<I16x8>(chroma[0].data() + x) - uo, v = load<I16x8>(chroma[1].data() + x) - vo;
-            const I16x8 a_lo = zip_lo(yy, u), a_hi = zip_hi(yy, u), b_lo = zip_lo(v, four), b_hi = zip_hi(v, four);
+            const I16x8 u = chroma(urow, x) - uo, v = chroma(vrow, x) - vo;
             I16x8 rgb[3];
-            for (int c = 0; c < 3; ++c) {
-                const I32x4 lo = madd(a_lo, yu[c]) + madd(b_lo, v1[c]), hi = madd(a_hi, yu[c]) + madd(b_hi, v1[c]);
-                rgb[c] = vclip(narrow(lo >> RgbMatrix::kShift, hi >> RgbMatrix::kShift), zero, full);
+            if constexpr (Yuv) {
+                // Share luma and rounding across the channels. Red has no U
+                // contribution and blue has no V contribution.
+                I32x4 values[3][2];
+                unroll<2>([&](auto i) __attribute__((always_inline)) {
+                    const auto widen = [](I16x8 a) __attribute__((always_inline)) {
+                        constexpr int j = decltype(i)::v * 4;
+                        return __builtin_convertvector(__builtin_shufflevector(a, a, j, j + 1, j + 2, j + 3), I32x4);
+                    };
+                    const I32x4 base = splat32(1 << (RgbMatrix::kShift - 1)) + widen(yy) * cy;
+                    values[0][i.v] = base + widen(v) * crv;
+                    values[1][i.v] = base + widen(u) * cgu + widen(v) * cgv;
+                    values[2][i.v] = base + widen(u) * cbu;
+                });
+                for (int c = 0; c < 3; ++c) {
+                    const auto* t = values[c];
+                    rgb[c] = vclip(narrow(t[0] >> RgbMatrix::kShift, t[1] >> RgbMatrix::kShift), I16x8{}, full);
+                }
+            } else {
+                const I16x8 four = splat(4);
+                const I16x8 a_lo = zip_lo(yy, u), a_hi = zip_hi(yy, u), b_lo = zip_lo(v, four), b_hi = zip_hi(v, four);
+                for (int c = 0; c < 3; ++c) {
+                    const I32x4 lo = madd(a_lo, yu[c]) + madd(b_lo, v1[c]), hi = madd(a_hi, yu[c]) + madd(b_hi, v1[c]);
+                    rgb[c] = vclip(narrow(lo >> RgbMatrix::kShift, hi >> RgbMatrix::kShift), I16x8{}, full);
+                }
             }
-            const I16x8 rg = rgb[0] | (rgb[1] << 8), ba = rgb[2] | (full << 8);
-            const I16x8 px[2] = {zip_lo(rg, ba), zip_hi(rg, ba)};
-            std::memcpy(out + x * 4, px, static_cast<size_t>(std::min(8, w - x)) * 4);
+            const I16x8 rg = pixel_pair(rgb[bgra ? 2 : 0], rgb[1]), ba = pixel_pair(rgb[bgra ? 0 : 2], full);
+            const I16x8 lo = zip_lo(rg, ba), hi = zip_hi(rg, ba);
+            if (x + 8 <= w) {
+                store(dst + x * 4, lo);
+                store(dst + x * 4 + 16, hi);
+            } else {
+                const I16x8 tail[2] = {lo, hi};
+                std::memcpy(dst + x * 4, tail, static_cast<size_t>(w - x) * 4);
+            }
         }
     }
+}
+
+// The planes need 8 readable samples behind each row. Each worker may take
+// any [first, end) range, including odd rows.
+inline void convert_rows(const RgbSource& s, const RgbMatrix& m, RgbTarget target, int first, int end) {
+#if !defined(__SSE2__)
+    const bool yuv = !m.factor[0][1] && !m.factor[2][2] &&
+                     m.factor[0][0] == m.factor[1][0] && m.factor[2][0] == m.factor[1][0];
+    if (yuv) return rgb_rows<true>(s, m, target, first, end);
+#endif
+    // Use paired dot products for general matrices and targets with PMADDWD.
+    rgb_rows<false>(s, m, target, first, end);
+}
+
+inline void convert_to_rgba(const RgbSource& s, const RgbMatrix& m, uint8_t* out) {
+    convert_rows(s, m, {out, 4 * s.width, nullptr}, 0, s.height);
 }
 
 } // namespace media::av1_detail

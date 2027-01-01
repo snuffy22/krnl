@@ -4,9 +4,11 @@
 
 #include "avc_input.h"
 #include "common/video.h"
+#include "common/video_surface.h"
 #include "SDL/SDL.h"
 #include "media/demux.h"
 #include "media/video.h"
+#include "media/video_queue.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,55 +22,115 @@ static long long now_us() {
     return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
 }
 
-static int play(media::Demuxer& demux, unsigned id, media::VideoDecoder& decoder,
-                SDL_Renderer* renderer, long fps) {
-    media::Packet packet;
-    media::VideoFrame frame;
+template<class Decoder>
+static int play(media::Demuxer& demux, unsigned id, Decoder& decoder, long fps) {
+    constexpr int depth = 5;
+    static abi::IoRing rings[depth];
+    std::unique_ptr<video::Surface> surfaces[depth];
+    media::VideoFrame buffers[depth];
+    bool mapped[depth] = {};
+    for (int i = 0; i < depth; ++i) {
+        usr::ring_init(rings[i]);
+        surfaces[i] = std::make_unique<video::Surface>(rings[i]);
+    }
+    SDL_Renderer* renderer = nullptr;
     SDL_Texture* texture = nullptr;
     SDL_Rect dst{};
     int frames = 0, late = 0;
     unsigned hash = 0;
-    long long decode_us = 0, draw_us = 0;
-    const auto start = now_us();
-    while (demux.read_packet(packet)) {
-        if (packet.stream_index != id) continue;
+    long long decode_us = 0, draw_us = 0, playback = 0;
+    media::Packet packet;
+    using Result = media::VideoQueue::Result;
+    auto decode = [&](int slot) {
+        auto read = [&] {
+            while (demux.read_packet(packet))
+                if (packet.stream_index == id) return true;
+            return false;
+        };
+        if (!read()) return Result::End;
+        auto& frame = buffers[slot];
+        auto& surface = *surfaces[slot];
+        bool& direct = mapped[slot];
         const auto t = now_us();
-        if (!decoder.decode(packet, frame) || !frame.valid()) {
-            printf("Decode failed at frame %d\n", frames);
-            SDL_DestroyTexture(texture);
-            return 1;
+        if constexpr (requires { typename Decoder::Picture; }) {
+            const typename Decoder::Picture* pic = nullptr;
+            for (;;) {
+                if (!decoder.decode_native(packet, pic)) return Result::Error;
+                if (pic) break;
+                // Hidden frames update reference slots without filling a presentation slot.
+                if (!read()) return Result::End;
+            }
+            frame.width = pic->width;
+            frame.height = pic->height;
+            direct = surface.prepare(frame.width, frame.height);
+            if (direct) {
+                decoder.convert_bgra(*pic, surface.rows());
+            } else {
+                frame.rgba.resize(size_t(frame.width) * frame.height * 4);
+                decoder.convert_rgba(*pic, frame.rgba.data(), frame.width * 4);
+            }
+        } else if (!decoder.decode(packet, frame) || !frame.valid()) return Result::Error;
+        decode_us += now_us() - t;
+        return Result::Frame;
+    };
+    auto show = [&](int slot) {
+        const auto& frame = buffers[slot];
+        auto& surface = *surfaces[slot];
+        const bool direct = mapped[slot];
+        if (!frames) {
+            if (direct) printf("software decode %dx%d direct XRGB\n", int(frame.width), int(frame.height));
+            playback = now_us();
         }
-        const auto decoded = now_us();
-        decode_us += decoded - t;
-        if (!texture || dst.w != int(frame.width) || dst.h != int(frame.height)) {
-            SDL_DestroyTexture(texture);
-            dst = {0, 0, int(frame.width), int(frame.height)};
-            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888,
-                                        SDL_TEXTUREACCESS_STREAMING, dst.w, dst.h);
-            printf("software decode %dx%d\n", dst.w, dst.h);
+        const auto t = now_us();
+        // Sample the same RGBA bytes in both paths, ignoring any row padding.
+        const size_t row = frame.width * 4;
+        for (size_t i = 0; i < row * frame.height; i += 4093) {
+            const size_t x = i % row;
+            const size_t offset = (x & 1) ? x : x ^ 2;
+            hash = hash * 31 + (direct ? surface.rows()[i / row][offset] : frame.rgba[i]);
         }
-        if (!texture || SDL_UpdateTexture(texture, nullptr, frame.rgba.data(), 4 * dst.w) ||
-            SDL_RenderCopy(renderer, texture, nullptr, &dst)) {
-            printf("Render failed at frame %d\n", frames);
-            SDL_DestroyTexture(texture);
-            return 1;
+        if (direct) {
+            if (!surface.present()) return false;
+        } else {
+            if (!renderer) renderer = SDL_CreateRenderer(nullptr, -1, 0);
+            if (!renderer) return false;
+            if (!texture || dst.w != int(frame.width) || dst.h != int(frame.height)) {
+                SDL_DestroyTexture(texture);
+                dst = {0, 0, int(frame.width), int(frame.height)};
+                texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888,
+                                            SDL_TEXTUREACCESS_STREAMING, dst.w, dst.h);
+                printf("software decode %dx%d\n", dst.w, dst.h);
+            }
+            if (!texture || SDL_UpdateTexture(texture, nullptr, frame.rgba.data(), 4 * dst.w) ||
+                SDL_RenderCopy(renderer, texture, nullptr, &dst)) {
+                printf("Render failed at frame %d\n", frames);
+                return false;
+            }
+            SDL_RenderPresent(renderer);
         }
-        SDL_RenderPresent(renderer);
         ++frames;
-        draw_us += now_us() - decoded;
-        // A cheap fingerprint for cross-device smoke tests. The host suite
-        // separately compares every pixel with independent decoder output.
-        for (size_t i = 0; i < frame.rgba.size(); i += 4093) hash = hash * 31 + frame.rgba[i];
+        draw_us += now_us() - t;
         if (fps) {
-            const auto remaining = start + frames * 1000000LL / fps - now_us();
+            const auto remaining = playback + frames * 1000000LL / fps - now_us();
             if (remaining < 0) ++late;
             else if (remaining > 1000) usleep(static_cast<unsigned>(remaining));
         }
-    }
+        return true;
+    };
+    media::VideoQueue queue;
+    const auto start = now_us();
+    const bool ok = queue.play(fps ? depth : 2, fps ? depth : 1, decode, show);
+    const auto end = now_us();
     SDL_DestroyTexture(texture);
+    SDL_DestroyRenderer(renderer);
+    if (!ok || !frames) {
+        printf("Playback failed at frame %d\n", frames);
+        return 1;
+    }
+    printf("timing startup_us=%lld playback_us=%lld\n", playback - start, end - playback);
     printf("frames=%d elapsed_us=%lld decode_us=%lld draw_us=%lld late=%d hash=%x\n",
-           frames, now_us() - start, decode_us, draw_us, late, hash);
-    return frames ? 0 : 1;
+           frames, end - start, decode_us, draw_us, late, hash);
+    return 0;
 }
 
 static int hardware(media::Demuxer& demux, unsigned id, long fps, bool overlay) {
@@ -185,17 +247,16 @@ extern "C" int main(int argc, char** argv) {
         return 1;
     }
     if (hw) return hardware(*demux, id, fps, overlay);
-    auto decoder = media::create_video_decoder(demux->streams()[id]);
+    const auto& stream = demux->streams()[id];
+    if (stream.codec == media::CodecId::Av1) {
+        auto decoder = std::make_unique<media::Av1VideoDecoder>();
+        if (!decoder->open(stream)) return 1;
+        return play(*demux, id, *decoder, fps);
+    }
+    auto decoder = media::create_video_decoder(stream);
     if (!decoder) {
         puts("Decoder unavailable");
         return 1;
     }
-    SDL_Renderer* renderer = SDL_CreateRenderer(nullptr, -1, 0);
-    if (!renderer) {
-        puts("Renderer unavailable");
-        return 1;
-    }
-    int result = play(*demux, id, *decoder, renderer, fps);
-    SDL_DestroyRenderer(renderer);
-    return result;
+    return play(*demux, id, *decoder, fps);
 }

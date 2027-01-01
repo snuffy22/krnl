@@ -21,6 +21,7 @@ clang++ $target -Iinclude -Iuser -Ilib -Iinclude/c++ -Iinclude/libc -Igpu \
 clang++ $target -Iinclude -Iuser -Ilib -Iinclude/c++ -Iinclude/libc -Igpu \
     -std=c++20 -O2 -fno-exceptions -fno-rtti -nostdinc++ \
     -c user/common/video.cc -o "$out/video.o"
-ld.lld -T user/user64.ld -z max-page-size=4096 --gc-sections -nostdlib -o "$out/videoplay" \
+# The SDK may also install shared libraries alongside the static archives.
+ld.lld -static -T user/user64.ld -z max-page-size=4096 --gc-sections -nostdlib -o "$out/videoplay" \
     "$out/main.o" "$out/video.o" ${MEDIA_LIBS:-} -L"$libs" -lSDL -lGL -lrivr -lcxx -lc -lusr
 echo "Built $out/videoplay"
