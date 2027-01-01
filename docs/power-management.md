@@ -282,11 +282,12 @@ Idle for 20 s it had 73 wakeups per second over all CPUs, which were busy for 0.
 
 ## Firmware console backlight
 
-On Intel 5916 and 3ea0 laptops with an active eDP firmware framebuffer, the
+On Intel 5916 and 3ea0 laptops with an active eDP panel, the
 backlight turns off after 10 minutes without keyboard, mouse or touch events.
 The first input wakes the display and still reaches the application. Output,
 status reads and traffic from a remote shell leave the timer alone. Input
 explicitly injected through the HID interface counts as local input.
+Use `panel.blank=300` on the kernel command line for a five-minute timeout.
 
 Read the current timeout in seconds and backlight state with `cat /dev/hidctl`.
 On a supported console, root can change the timeout or wake the panel.
@@ -303,9 +304,11 @@ last disables blanking. All three wake a blanked display. The range is
 
 Only the backlight enable bit changes. The panel stays powered, the display
 link keeps scanning, and the previous brightness and watermarks are preserved.
-The kernel restores the light if the input service exits while blanked or
-a graphics driver takes over. This timer does not control a GPU server's
-display or a legacy VGA console.
+When the Intel driver takes over, the kernel restores the firmware backlight.
+The input service then sends blank and wake requests to the graphics server,
+which serializes them with display changes. Closing the input service's control
+file wakes the panel. The kernel also restores the light if the server that
+blanked it exits. This timer does not control a legacy VGA console.
 
 ## I²C pointer polling
 

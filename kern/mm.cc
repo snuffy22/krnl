@@ -497,8 +497,8 @@ static int32_t lookup_rc(hal::fdt::Lookup rc) {
          : rc == hal::fdt::Lookup::kMalformed ? abi::kErrInval : abi::kErrNoEnt;
 }
 
-// Only the firmware console may blank an unclaimed eDP panel. Remember who
-// cleared the backlight bit so a dead input server cannot strand a dark screen.
+// The firmware console controls an unclaimed panel. After takeover only
+// its PCI driver may blank it. Restore the backlight on either owner's exit.
 static ConsolePanel panel;
 
 static bool is_console_panel_dev(const PciDevice& d) {
@@ -515,7 +515,8 @@ static int32_t console_panel(Task* t, uint64_t op) {
     if (!g_boot->fb_phys || !g_hal->map_mmio) return abi::kErrNotImpl;
     for (const auto& d : g_pci_devs) {
         if (!is_console_panel_dev(d)) continue;
-        if (d.owner_pid || d.dma_pid) return abi::kErrBusy;
+        if ((d.owner_pid || d.dma_pid) &&
+            (op != abi::kPanelBlank || !panel.driver(t->pid, d.owner_pid, d.dma_pid))) return abi::kErrBusy;
         const auto& bar = d.bars[0];
         if (!bar.addr || (bar.flags & abi::kPciBarIo) || bar.size < 0xc8000 || !(d.cmd & abi::kPciCmdMemSpace))
             return abi::kErrNotImpl;

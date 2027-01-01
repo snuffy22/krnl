@@ -9,6 +9,7 @@
 #include "common/open_files.h"
 #include "common/ready_files.h"
 #include "common/brightness.h"
+#include "common/cmdline.h"
 #include "common/klog.h"
 #include "common/pm_hook.h"
 #include "common/ring_client.h"
@@ -183,18 +184,40 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     abi::IpcMsg msg{};
     const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
-    auto panel_rc = [&](uint32_t op) {
-        auto q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapConsolePanel, 107);
-        q.aux[0] = op;
-        return usr::ring_call(ring, q);
+    // The display can change owners after HID starts. Only fall back to
+    // the GPU on a busy panel, and wake through the same open control file.
+    const int32_t probe = hw_poll ? usr::console_panel(ring, abi::kPanelProbe) : abi::kErrNotImpl;
+    const bool have_panel = probe == 0 || probe == abi::kErrBusy;
+    int32_t gpu_panel = -1;
+    const auto set_dark = [&](bool dark) {
+        if (dark) {
+            const int32_t rc = usr::console_panel(ring, abi::kPanelBlank);
+            if (rc != abi::kErrBusy) return rc == 0;
+            gpu_panel = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenWrite);
+            if (gpu_panel < 0) return false;
+            if (usr::gpu_panel_request(ring, gpu_panel, true) == 0) return true;
+        } else {
+            if (gpu_panel < 0) return usr::console_panel(ring, abi::kPanelWake) == 0;
+            const int32_t rc = usr::gpu_panel_request(ring, gpu_panel, false);
+            // The kernel restores the light on GPU driver exit.
+            if (rc != 0 && rc != abi::kErrReset && rc != abi::kErrBadFd) return false;
+        }
+        (void)usr::close(ring, gpu_panel);
+        gpu_panel = -1;
+        return !dark;
     };
-    auto panel = [&](uint32_t op) { return panel_rc(op) == 0; };
-    const bool have_panel = hw_poll && panel(abi::kPanelProbe);
     usr::PmHook scanout;
-    if (have_panel) (void)scanout.init(ring, "51-scanout");
+    if (probe == 0) (void)scanout.init(ring, "51-scanout");
     uint32_t configurations = 0;
     bool keyboard = false, stream = false, pointer = false, elan = false;
     auto& idle = state.display;
+    if (have_panel) {
+        usr::Vec<char> cmdline;
+        const char* value;
+        size_t len;
+        if (usr::read_cmdline(ring, cmdline) && usr::cmdline_value(cmdline.data(), "panel.blank=", value, len))
+            (void)idle.configure(value, len);
+    }
     uint32_t kbd_clients = 0, mouse_clients = 0;
     int32_t consctl_fd = -1;
     const auto forward_to_cons = [&]() {
@@ -268,9 +291,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             uint64_t sec;
             uint32_t ns;
             if (usr::clock_monotonic(ring, &sec, &ns)) {
-                const uint32_t delay = idle.update(sec * 1000 + ns / 1000000, [&](bool dark) {
-                    return panel(dark ? abi::kPanelBlank : abi::kPanelWake);
-                });
+                const uint32_t delay = idle.update(sec * 1000 + ns / 1000000, set_dark);
                 if (delay && (!(recv.op_flags & abi::kIpcRecvTimeout) || delay < recv.aux[1])) {
                     recv.op_flags |= abi::kIpcRecvTimeout;
                     recv.aux[1] = delay;
@@ -280,24 +301,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         polled.update(ring, events_of);
         const int32_t r = usr::ipc_recv(ring, recv);
         if (r <= 0) continue;
-        if (have_panel && scanout.handle_checked(ring, msg,
+        if (probe == 0 && scanout.handle_checked(ring, msg,
                 [] { return 0; }, [] { return 0; },
                 [&]() -> int32_t {
-                    const int32_t start = panel_rc(abi::kPanelFrame);
+                    const int32_t start = usr::console_panel(ring, abi::kPanelFrame);
                     if (start == abi::kErrBusy) return abi::kErrNotImpl; // GPU takeover
                     if (start < 0) return start;
                     for (int i = 0; i < 5; ++i) {
                         usr::sleep_ms(ring, 20);
-                        const int32_t next = panel_rc(abi::kPanelFrame);
+                        const int32_t next = usr::console_panel(ring, abi::kPanelFrame);
                         if (next == abi::kErrBusy) return abi::kErrNotImpl; // GPU takeover
                         if (next < 0) return next;
                         if (next != start) return abi::kErrOk;
                     }
                     return abi::kErrIo;
-                }, [&] { return panel_rc(abi::kPanelWake); })) continue;
+                }, [&] { return usr::console_panel(ring, abi::kPanelWake); })) continue;
         if (pm.handle_checked(
                 ring, msg,
                 [&]() -> int32_t {
+                    if (idle.dark && !set_dark(false)) return abi::kErrIo;
+                    idle.dark = false;
+                    idle.activity = true;
                     state.held_key = {};
                     const auto* aux = drv ? drv->ps2_aux : nullptr;
                     configurations = aux ? aux->configurations : 0;
@@ -314,7 +338,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         drv->resume(drv, ring);
                         if (drv->ps2_aux) start_pad(ring, sink);
                     }
-                    if (have_panel) (void)panel(abi::kPanelWake);
+                    if (have_panel) (void)usr::console_panel(ring, abi::kPanelWake);
                     usr::KlogLine(ring).s("hid-srv: pm resumed");
                     return abi::kErrOk;
                 },
@@ -429,7 +453,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     drv ? drv->kbd_irq : 0u, drv ? drv->mouse_irq : 0u, drv ? drv->poll_ms : 0u);
                 p = usr::fmt_append(out, p, " key_presses=%u", state.key_presses);
                 if (have_panel) {
-                    if (idle.dark && panel_rc(abi::kPanelProbe) == abi::kErrBusy) idle.dark = false;
+                    if (idle.dark && gpu_panel < 0 && usr::console_panel(ring, abi::kPanelProbe) == abi::kErrBusy) idle.dark = false;
                     p = usr::fmt_append(out, p, " blank_s=%u backlight=%s", idle.seconds, idle.dark ? "off" : "on");
                 }
                 if (drv && drv->ps2_aux) {

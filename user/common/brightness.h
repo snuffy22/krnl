@@ -1,12 +1,32 @@
-// Adjust a framebuffer backlight in five percentage point steps.
+// Framebuffer backlight controls for input and display servers.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
+#include "abi/platform.h"
 #include "read_all.h"
 
 namespace usr {
+
+inline int32_t console_panel(abi::IoRing& ring, uint32_t op) {
+    auto q = make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapConsolePanel, 107);
+    q.aux[0] = op;
+    return ring_call(ring, q);
+}
+
+// Requests to the graphics server must complete before HID reports the change.
+inline constexpr char kBlankPanel[] = "blank 1", kWakePanel[] = "blank 0";
+inline constexpr uint32_t kPanelCmdLen = sizeof(kBlankPanel) - 1;
+static_assert(sizeof(kBlankPanel) == sizeof(kWakePanel));
+
+inline int32_t gpu_panel_request(abi::IoRing& ring, int32_t fd, bool dark) {
+    const char* cmd = dark ? kBlankPanel : kWakePanel;
+    auto q = make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(cmd), kPanelCmdLen, 0, 108);
+    q.flags = abi::kSqeFlagWaitReply;
+    const int32_t n = call_service(ring, q);
+    return n < 0 ? n : static_cast<uint32_t>(n) == kPanelCmdLen ? abi::kErrOk : abi::kErrIo;
+}
 
 inline void step_brightness(abi::IoRing& ring, int direction) {
     constexpr char ctl[] = "/dev/fb0/ctl";

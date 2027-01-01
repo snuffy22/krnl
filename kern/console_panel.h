@@ -1,4 +1,4 @@
-// Backlight of an unclaimed Gen9 eDP firmware console.
+// Backlight of a firmware or driver-owned Gen9 eDP panel.
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include <stdint.h>
@@ -12,6 +12,11 @@ struct ConsolePanel {
     volatile uint32_t* control = nullptr;
     volatile uint32_t* frame = nullptr;
     uint32_t owner = 0;
+
+    // A mapped BAR alone is insufficient when another task owns the PCI function.
+    static bool driver(uint32_t pid, uint32_t pci, uint32_t dma) {
+        return pid && dma == pid && (!pci || pci == pid);
+    }
 
     bool ready() const {
         if (!edp || !control) return false;

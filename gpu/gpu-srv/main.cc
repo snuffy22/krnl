@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/modinfo.h"
+#include "common/brightness.h"
 #include "common/cmdline.h"
 #include "common/pci_client.h"
 #include "common/pm_hook.h"
@@ -760,6 +761,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::fmt_append(pm_name, 0, "10-gpu%u", card);
         (void)pm.init(ring, pm_name);
     }
+    // HID holds the control file open while idle. Serialize the backlight
+    // change with modesetting here, without taking DRM master from a client.
+    uint32_t blanker = 0;
+    const auto wake_panel = [&]() {
+        if (blanker && usr::console_panel(ring, abi::kPanelWake) != 0) return false;
+        blanker = 0;
+        return true;
+    };
     uint32_t pm_saved_w = 0, pm_saved_h = 0, pm_saved_depth = 0, pm_saved_scanout = 0;
     if (ep_ctl < 0 || ep_data < 0 || ep_modes < 0 || ep_edid < 0 || ep_drm < 0)
         cons_log(ring, "cannot register every device path", nullptr, nullptr, 0, "");
@@ -861,6 +870,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 dev->power_deadline_us = 0;
                 dev->hw_power_timeout(dev);
             }
+            (void)wake_panel();
             dev->hw_stop(dev);
             cons_log(ring, "stopped", nullptr, nullptr, 0, "");
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
@@ -890,6 +900,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 ring, msg,
                 [&]() -> int32_t {
                     if (dev) {
+                        if (!wake_panel()) return abi::kErrIo;
                         pm_saved_w = dev->width;
                         pm_saved_h = dev->height;
                         pm_saved_depth = dev->depth();
@@ -958,6 +969,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen) && ep == ep_drm) {
             reply_code = open_drm_file(msg.client_id, msg.client_uid);
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+            if (ep == ep_ctl && blanker && msg.client_id == blanker) (void)wake_panel();
             if (ep == ep_data) {
                 for (size_t i = 0; i < g_fb_writers.size(); ++i) {
                     if (g_fb_writers[i] != msg.client_id) continue;
@@ -1279,7 +1291,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             if (ep == ep_ctl && buf && msg.len > 0 && dev) {
-                if (!can_access_scanout(msg.client_id, msg.client_uid)) {
+                const bool blank = msg.len == usr::kPanelCmdLen && starts_with(buf, msg.len, usr::kBlankPanel);
+                const bool wake = msg.len == usr::kPanelCmdLen && starts_with(buf, msg.len, usr::kWakePanel);
+                if (blank || wake) {
+                    constexpr uint32_t caps = abi::kCapConsole | abi::kCapServer;
+                    if (!scope.console || (msg.client_caps & caps) != caps || !msg.client_id)
+                        reply_code = abi::kErrPerm;
+                    else if (blanker && blanker != msg.client_id) reply_code = abi::kErrBusy;
+                    else if (wake) reply_code = wake_panel() ? static_cast<int32_t>(msg.len) : abi::kErrIo;
+                    else {
+                        reply_code = usr::console_panel(ring, abi::kPanelBlank);
+                        if (reply_code == 0) blanker = msg.client_id, reply_code = static_cast<int32_t>(msg.len);
+                    }
+                } else if (!can_access_scanout(msg.client_id, msg.client_uid)) {
                     reply_code = abi::kErrPerm;
                 } else if (starts_with(buf, msg.len, "pnvopt ")) {
                     size_t pos = 7;
