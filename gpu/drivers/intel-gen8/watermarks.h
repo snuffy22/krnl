@@ -86,7 +86,7 @@ template <class Io> bool latencies(Io& d, uint16_t lat10[8]) {
 constexpr bool supported(uint16_t device) { return device == 0x5916 || device == 0x3ea0; }
 
 struct Firmware {
-    uint32_t src, ht, vt, buf, surf, line, stride, scaler, window;
+    uint32_t src, ht, vt, buf, surf, line, stride, scaler, window, pos;
     uint32_t width() const { return (src >> 16) + 1; }
     uint32_t height() const { return (src & 0xffff) + 1; }
     bool operator==(const Firmware&) const = default;
@@ -113,6 +113,7 @@ struct Firmware {
         line = d.rd(kWmLinetime) & 511;
         stride = d.rd(kPlaneStride);
         scaler = d.rd(kPsCtrl);
+        pos = d.rd(kPsWinPos);
         // Pipe upscaling needs no rate adjustment. Exclude plane scaling and downscaling.
         window = (scaler & kScalerEnable) ? d.rd(kPsWinSize) : (width() << 16) | height();
         if (width() > (window >> 16) || height() > (window & 0xffff)) return false;
@@ -138,11 +139,14 @@ struct Plan {
         return true;
     }
 
-    template <class Io> bool prepare(Io& d) {
+    // For a larger source preserve the enabled levels and only raise their
+    // allowances. The console path enables low-power levels from WM0.
+    template <class Io> bool prepare(Io& d, bool native = false) {
         if (!mode.read(d)) return false;
         for (unsigned i = 0; i < 8; ++i) {
             original[i] = target[i] = d.rd(reg::kPlaneWm + i * 4);
-            if (bool(original[i] & reg::kSklWmEnable) != (i == 0)) return false;
+            const bool enabled = original[i] & reg::kSklWmEnable;
+            if (i == 0 ? !enabled : enabled && !native) return false;
         }
         // WM_LINETIME is rounded up to eighths of a microsecond. Use the
         // upper clock bound and cross-check it against consecutive vblanks.
@@ -159,12 +163,25 @@ struct Plan {
         const uint32_t alloc = (mode.buf >> 16) - (mode.buf & 1023) + 1;
         uint16_t latency[8];
         SklWm w;
-        if (!latencies(d, latency) || !linear(latency, clock, ht, mode.width(), alloc, w, true) || !w.level[1]) return false;
+        const uint32_t width = native ? (mode.ht & 0xffff) + 1 : mode.width();
+        if (!latencies(d, latency) || !linear(latency, clock, ht, width, alloc, w, true) || !w.level[1]) return false;
         const uint32_t blocks = original[0] & 1023, lines = original[0] >> 14 & 31;
         if (!blocks || blocks >= alloc) return false;
-        for (unsigned i = 1; i < 8 && w.level[i]; ++i) {
+        if (native && (blocks < (w.level[0] & 1023) || lines < (w.level[0] >> 14 & 31))) return false;
+        for (unsigned i = 1; i < 8; ++i) {
+            if (native && !(original[i] & reg::kSklWmEnable)) continue;
+            if (!w.level[i]) {
+                if (native) return false;
+                break;
+            }
             if (latency[i] < latency[i - 1]) return false;
-            const uint32_t b = w.level[i] & 1023, l = w.level[i] >> 14 & 31;
+            uint32_t b = w.level[i] & 1023, l = w.level[i] >> 14 & 31;
+            if (native) {
+                const uint32_t old_b = original[i] & 1023, old_l = original[i] >> 14 & 31;
+                if (old_b >= alloc) return false;
+                if (b < old_b) b = old_b;
+                if (l < old_l) l = old_l;
+            }
             target[i] = reg::kSklWmEnable | ((l < lines ? lines : l) << 14) | (b < blocks ? blocks : b);
         }
         return matches(d, original);

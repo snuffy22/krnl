@@ -977,6 +977,39 @@ void test_firmware_wm(bool scaled) {
     d.disp.mode = ~0u;
     display_hooks(d);
     CHECK(plan.matches(d, plan.target));
+    if (scaled) {
+        // The console enabled LP levels at 1024x768. Recheck those levels
+        // before growing to the active eDP timing, and restore on stop.
+        auto& s = d.disp;
+        s.trans = reg::kTransEdp;
+        s.max_w = s.width = d.width = 1024;
+        s.max_h = s.height = d.height = 768;
+        s.active_w = 1920, s.active_h = 1080;
+        d.pool = at(reg::kPlaneSurf);
+        d.vram_bytes = 1920 * 1080 * 4;
+        std::vector<uint32_t> pixels(1920 * 1080);
+        d.pixels = pixels.data();
+        --d.vram_bytes;
+        CHECK(!d.hw_set_mode(&d, 1920, 1080, 32));
+        ++d.vram_bytes;
+        at(reg::kPlaneWm) = 0x80004001;
+        CHECK(!d.hw_set_mode(&d, 1920, 1080, 32));
+        at(reg::kPlaneWm) = plan.original[0];
+        CHECK(plan.matches(d, plan.target));
+        // A failed native stride must put back the entire scaled console.
+        g_card.written = [](uint32_t r, uint32_t v) {
+            if (r == reg::kPlaneStride && v == 120) Model::at(r) = 64;
+            Model::self->written(r, v);
+        };
+        CHECK(!d.hw_set_mode(&d, 1920, 1080, 32));
+        CHECK(!s.expanded && !d.hw_lost && plan.matches(d, plan.target));
+        g_card.written = [](uint32_t r, uint32_t v) { Model::self->written(r, v); };
+        CHECK(d.hw_set_mode(&d, 1920, 1080, 32));
+        CHECK(s.expanded && d.pitch == 7680 && d.width == 1920 && d.height == 1080);
+        CHECK(at(reg::kPipeSrc) == 0x77f0437 && at(reg::kPlaneStride) == 120 && !at(reg::kPsCtrl));
+        CHECK((at(reg::kPlaneWm + 28) & 1023) > (plan.target[7] & 1023));
+        CHECK(display_restore(d) && plan.matches(d, plan.target));
+    }
     g_card.step = 0;
 }
 

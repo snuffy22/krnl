@@ -57,6 +57,13 @@ mode alone. Keep it within the first 127 bytes of the kernel command line.
 On x86_64 check the VBE framebuffer line in `dmesg` and the active mode in
 `cat /dev/fb0/ctl` after starting `gpu-srv`. UEFI uses its own graphics path.
 
+On an Intel 5916 or 3ea0 laptop, firmware may scale a smaller framebuffer
+to the panel's native timing. With `vbe=1920x1080` and a matching active
+eDP timing, `gpu-srv` checks the display buffers and watermarks before
+switching to an unscaled source. Check for `1920x1080@60 (preferred,current)`
+in `/dev/fb0/modes` on a 60 Hz panel and a pitch of 7680 in `/dev/fb0/ctl`.
+Stopping the driver restores the firmware source and scaler.
+
 ### USB stick for 32-bit PCs
 
 ```

@@ -151,8 +151,19 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     Display& s = d.disp;
     const uint32_t pitch = (w * 4 + 63) & ~63u;
     const bool scale = w != s.active_w || h != s.active_h;
-    // vol 2c PS_CTRL, PF_CTRL: no scaling of sources wider than 4096; the firmware's watermarks cover its size
-    if (w < 64 || h < 64 || w > s.max_w || h > s.max_h || (scale && w > 4096) || uint64_t{pitch} * h > d.vram_bytes) return false;
+    // Vol 2c PS_CTRL, PF_CTRL: no scaling of sources wider than 4096.
+    if (w < 64 || h < 64 || w > 8192 || h > 4096 || (scale && w > 4096) || uint64_t{pitch} * h > d.vram_bytes) return false;
+    const bool expand = w > s.max_w || h > s.max_h;
+    if (expand) {
+        // Keep the running eDP link. The larger source uses pages in the
+        // driver's GGTT pool, so restore the console before releasing them.
+        if (scale || s.expanded || s.timing.clock || s.pipe || s.trans != reg::kTransEdp ||
+            s.width != s.max_w || s.height != s.max_h ||
+            !wm::supported(d.chip.device) || d.live_tile || d.queued != ~0ull || !s.console.prepare(d, true)) return false;
+        const auto& old = s.console.mode;
+        if (old.surf != d.pool || (old.ht & 0xffff) + 1 != w || (old.vt & 0xffff) + 1 != h ||
+            !(old.scaler & reg::kScalerEnable)) return false;
+    }
     // the copy engine clears the new screen, after all earlier work
     const bool blt = d.bcs && d.bcs->ok && d.hw_fill_rect && d.hw_fill_rect(&d, 0, pitch / 4, 0, 0, w, h, 0);
     Engine* const engines[] = {d.rcs, d.bcs};
@@ -162,7 +173,23 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
         for (uint64_t i = 0; i < uint64_t{pitch} / 4 * h; ++i) d.pixels[i] = 0;
         wmb();
     }
+    if (expand) {
+        const auto result = s.console.apply(d);
+        if (result == wm::Plan::Result::RestoreFailed) d.hw_lost = true;
+        if (result != wm::Plan::Result::Applied) return false;
+        s.expanded = true;
+    }
     program(d, w, h, pitch);
+    if (expand) {
+        wm::Firmware now{};
+        if (!next_frame(d) || !next_frame(d) || !now.read(d) || now.width() != w || now.height() != h ||
+            now.stride * 64 != pitch || now.surf != d.pool || (now.scaler & reg::kScalerEnable)) {
+            if (!display_restore(d)) d.hw_lost = true;
+            return false;
+        }
+        s.max_w = w, s.max_h = h;
+        d.log("display: native eDP source ", w, " x ", h);
+    }
     d.width = w, d.height = h, d.pitch = pitch, d.fb_bytes = size_t{pitch} * h;
     s.width = w, s.height = h, s.stride = pitch, d.shown = 0;
     wait_surface(d, d.pool, 2 * kFrameUs);
@@ -193,7 +220,7 @@ bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
     if (depth != 32) return false;
     const uint32_t max_clock = ddi_max_clock(d);
     modes::ModeTiming m;
-    if (max_clock && (w != s.active_w || h != s.active_h) && modes::mode_pick(&s.info, w, h, max_clock, m) && m.hdisplay == w &&
+    if (!s.expanded && max_clock && (w != s.active_w || h != s.active_h) && modes::mode_pick(&s.info, w, h, max_clock, m) && m.hdisplay == w &&
         m.vdisplay == h) {
         if (uint64_t{(w * 4 + 63) & ~63u} * h > d.vram_bytes) return false;
         if (!ddi_modeset(d, m)) {
@@ -328,6 +355,25 @@ bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
 }
 
 } // namespace
+
+// Restore the original source and scaler before reducing the watermarks.
+// The surface address alone is unchanged, so wait for the new frame.
+bool display_restore(Device& d) {
+    Display& s = d.disp;
+    if (!s.expanded) return true;
+    const auto& old = s.console.mode;
+    if (!next_frame(d)) return false;
+    d.wr(reg::kPipeSrc, old.src);
+    d.wr(reg::kPsCtrl, old.scaler);
+    d.wr(reg::kPsWinPos, old.pos);
+    d.wr(reg::kPsWinSize, old.window);
+    d.wr(reg::kPlaneSize, (old.src << 16) | (old.src >> 16));
+    d.wr(reg::kPlaneStride, old.stride);
+    d.wr(reg::kPlaneSurf, old.surf);
+    if (!next_frame(d) || !next_frame(d) || !s.console.restore(d)) return false;
+    s.expanded = false;
+    return true;
+}
 
 // The plane that shows the firmware's framebuffer becomes ours; the GGTT ranges the others read stay.
 bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used) {

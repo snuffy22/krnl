@@ -102,7 +102,7 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
 // The firmware's framebuffer shows again, and each engine gets a second to finish.
 void stop_hook(FbDev* self) {
     Device& d = dev(self);
-    const bool shown = !d.hw_set_scanout || d.hw_set_scanout(self, 0, true);
+    const bool shown = (!d.hw_set_scanout || d.hw_set_scanout(self, 0, true)) && display_restore(d);
     Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
     const bool stopped = engines_stop(d);
@@ -141,6 +141,17 @@ FbDev* probe_intel_gen8_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.lrc_pages = lrc_pages(d);
     if (d.lrc_pages != d.info_hw->lrc_pages) d.log("rcs: context pages ", d.lrc_pages);
     fence_hooks(d), sys_hooks(d), status_hooks(d), display_hooks(d);
+    // EFI may hand us a scaled console despite an explicit native vbe= request.
+    const Display& s = d.disp;
+    if (d.hw_set_mode && wm::supported(d.chip.device) && s.trans == reg::kTransEdp &&
+        (s.active_w > s.max_w || s.active_h > s.max_h)) {
+        char tag[32] = "vbe=";
+        size_t n = usr::append_uint(tag, 4, s.active_w);
+        tag[n++] = 'x';
+        tag[usr::append_uint(tag, n, s.active_h)] = 0;
+        if (usr::cmdline_has(ring, tag) && !d.hw_set_mode(&d, s.active_w, s.active_h, 32))
+            d.log("display: could not expand firmware source");
+    }
     render_start(d);
     if (d.video_requested) add(d, video_start(d) ? " vcs ok" : " vcs unavailable");
     d.hw_info = d.info;

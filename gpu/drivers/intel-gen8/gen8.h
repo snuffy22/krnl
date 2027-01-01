@@ -99,7 +99,9 @@ struct Display {
     uint32_t width = 0, height = 0;
     uint32_t stride = 0;    // bytes
     uint32_t active_w = 0, active_h = 0; // timing of the transcoder
-    uint32_t max_w = 0, max_h = 0;       // source sizes the firmware's watermarks hold
+    uint32_t max_w = 0, max_h = 0;       // source sizes covered by the linear watermarks
+    wm::Plan console{};     // saved before expanding an upscaled eDP source
+    bool expanded = false;
     uint32_t refresh = 0;   // Hz, 0 until measured
     uint32_t port = 0;      // DDI A-E driving the transcoder
     uint32_t mode = 0;      // TRANS_DDI_FUNC_CTL mode select
@@ -229,6 +231,7 @@ bool rcs_init(Device& d); // creates the render engine, its setup runs in each n
 // display.cc
 bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used);
 void display_hooks(Device& d);
+bool display_restore(Device& d);
 void display_edid(Device& d, uint32_t gmbus0, uint32_t pin);
 void display_dp(Device& d);
 uint32_t chv_ddc_pin(const Device& d);
