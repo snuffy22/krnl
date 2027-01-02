@@ -1,5 +1,5 @@
 // Position of an open file, shared by all descriptors and processes that have it
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
