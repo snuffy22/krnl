@@ -187,7 +187,7 @@ int32_t sh_echo(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_b
 }
 
 bool sh_copy_output(abi::IoRing& ring, int32_t from, int32_t cons_fd,
-                    char (&buf)[512], size_t* console_tail) {
+                    char (&buf)[usr::SharedPage::kBytes], size_t* console_tail, usr::SharedPage& page) {
     size_t used = console_tail ? usr::append_str(buf, 0, "[sh] pipeline_out=") : 0;
     bool ok = true;
     for (;;) {
@@ -199,8 +199,9 @@ bool sh_copy_output(abi::IoRing& ring, int32_t from, int32_t cons_fd,
             *console_tail = ok ? used : 0;
             return ok && n == 0;
         }
-        if (n <= 0 || used == sizeof(buf)) {
-            if (ok) ok = usr::write_all(ring, cons_fd, buf, used);
+        // Keep the old flush threshold for slow producers, but drain a full page when available.
+        if (n <= 0 || used >= 512) {
+            if (ok) ok = usr::write_all(ring, cons_fd, buf, used, page);
             if (n <= 0) return ok && n == 0;
             used = 0;
         }
@@ -365,11 +366,12 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         if (status == 0) (void)usr::write_all(ring, pipe_source, source, source_len);
         usr::close(ring, pipe_source);
     }
-    static char output[512];
+    static char output[usr::SharedPage::kBytes];
+    usr::SharedPage page(ring);
     const bool capture_console = status == 0 && infile >= 0 && outfile < 0;
     size_t tail = 0;
     if (status == 0 && infile >= 0) {
-        if (!sh_copy_output(ring, infile, cons_fd, output, capture_console ? &tail : nullptr)) status = 1;
+        if (!sh_copy_output(ring, infile, cons_fd, output, capture_console ? &tail : nullptr, page)) status = 1;
     }
     if (infile >= 0) usr::close(ring, infile);
     if (outfile >= 0) usr::close(ring, outfile);
@@ -385,7 +387,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         if (i + 1 == count && status == 0) status = result;
     }
     if (capture_console) {
-        if (tail && !usr::write_all(ring, cons_fd, output, tail)) status = 1;
+        if (tail && !usr::write_all(ring, cons_fd, output, tail, page)) status = 1;
         sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
     }
     return status;

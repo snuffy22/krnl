@@ -10,7 +10,7 @@ extern "C" int main(void) {
     uint64_t lines = 0, words = 0, bytes = 0;
     bool in_word = false;
 
-    char buf[128];
+    static char buf[16 * 1024];
     for (;;) {
         const ssize_t n = read(0, buf, sizeof(buf));
         if (n <= 0) break;

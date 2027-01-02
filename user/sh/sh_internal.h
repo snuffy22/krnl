@@ -350,7 +350,7 @@ void sh_redirect_error(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char
                        const char* path, int32_t error, bool input = false);
 int32_t sh_echo(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* raw);
 bool sh_copy_output(abi::IoRing& ring, int32_t from, int32_t cons_fd,
-                    char (&buf)[512], size_t* console_tail);
+                    char (&buf)[usr::SharedPage::kBytes], size_t* console_tail, usr::SharedPage& page);
 int32_t sh_spawn_module(abi::IoRing& ring, const char* name, const char* args, uint32_t mode,
                         int32_t infile, int32_t outfile, int32_t errfile = -1);
 int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWords& words,

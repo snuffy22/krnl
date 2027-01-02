@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
-#include "ring_client.h"
+#include "shm_map.h"
 
 namespace usr {
 
@@ -73,23 +73,45 @@ public:
 };
 
 // Writes everything at the position of an open file or into a pipe.
-inline bool write_all(abi::IoRing& ring, int32_t fd, const char* data, size_t len) {
-    FilePosition pos(ring, fd);
+// A caller draining a stream can reuse a page across synchronous writes.
+template<bool Shared>
+inline bool write_all_impl(abi::IoRing& ring, int32_t fd, const char* data, size_t len, SharedPage* page) {
+    const int32_t status = ring_call(ring, make_sqe(abi::OpCode::kFileStatus, static_cast<uint32_t>(fd), 0, 0, abi::kStatusGet, 0));
+    const bool pipe = status >= 0 && (status & abi::kStatusPipe);
+    if (status < 0 || !(status & abi::kStatusServer)) page = nullptr;
+    FilePosition pos(ring, fd, !pipe);
     while (len > 0) {
-        const size_t count = len < sizeof(abi::IpcMsg::data) ? len : sizeof(abi::IpcMsg::data);
-        abi::Sqe sq = make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(data), static_cast<uint32_t>(count), 0, 53);
-        sq.flags = abi::kSqeFlagWaitReply;
-        sq.aux[1] = pos.at;
+        const size_t limit = pipe || (Shared && page) ? SharedPage::kBytes : sizeof(abi::IpcMsg::data);
+        const size_t count = len < limit ? len : limit;
         int32_t n;
-        while ((n = ring_call(ring, sq)) == abi::kErrAgain) (void)ring_call(ring, make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+        if (Shared && page && count > sizeof(abi::IpcMsg::data)) {
+            n = page->write(fd, data, static_cast<uint32_t>(count), pos.at);
+            if (!page->data()) { // Could not allocate the page. No write was submitted.
+                page = nullptr;
+                continue;
+            }
+        } else {
+            // Pipes take the entire buffer. Services accept up to the inline payload.
+            abi::Sqe sq = make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(data), static_cast<uint32_t>(count), 0, 53);
+            sq.flags = abi::kSqeFlagWaitReply;
+            sq.aux[1] = pos.at;
+            n = call_service(ring, sq);
+        }
         if (n <= 0 || static_cast<size_t>(n) > count) return false;
         pos.at += static_cast<uint32_t>(n);
         data += n;
         len -= static_cast<size_t>(n);
     }
-    const int32_t status = ring_call(ring, make_sqe(abi::OpCode::kFileStatus, static_cast<uint32_t>(fd), 0, 0, abi::kStatusGet, 0));
     if (status >= 0 && (static_cast<uint32_t>(status) & abi::kOpenAppend)) pos.at = file_size(ring, fd, pos.at);
     return true;
+}
+
+inline bool write_all(abi::IoRing& ring, int32_t fd, const char* data, size_t len) {
+    return write_all_impl<false>(ring, fd, data, len, nullptr);
+}
+
+inline bool write_all(abi::IoRing& ring, int32_t fd, const char* data, size_t len, SharedPage& page) {
+    return write_all_impl<true>(ring, fd, data, len, &page);
 }
 
 } // namespace usr

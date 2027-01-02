@@ -594,7 +594,8 @@ uint32_t parse_u32(const char* s) {
 
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s) {
     if (g_pipe_stdout) {
-        (void)usr::write_all(ring, 1, s, usr::cstr_len(s));
+        usr::SharedPage page(ring);
+        (void)usr::write_all(ring, 1, s, usr::cstr_len(s), page);
         return;
     }
     const uint32_t sid = (g_tx_shm_id != 0) ? g_tx_shm_id : shm_id;
