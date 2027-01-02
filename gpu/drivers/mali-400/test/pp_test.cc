@@ -43,7 +43,17 @@ void run(const Compiled* c, RunCtx* ctx) {
 } // namespace gpu::shader::jit
 
 namespace gpu::sw {
-bool sw_pack_clear(abi::PipeFmt, const pipe::Clear&, uint8_t[16]) { return false; }
+// Only the opaque primary colors used by the clear test.
+bool sw_pack_clear(abi::PipeFmt fmt, const pipe::Clear& op, uint8_t out[16]) {
+    if (fmt != abi::PipeFmt::kR8G8B8A8Unorm && fmt != abi::PipeFmt::kB8G8R8A8Unorm) return false;
+    const bool bgra = fmt == abi::PipeFmt::kB8G8R8A8Unorm;
+    for (unsigned i = 0; i < 4; ++i) {
+        const float v = op.color[bgra && !(i & 1u) ? 2 - i : i];
+        if (v != 0 && v != 1) return false;
+        out[i] = v == 1 ? 255 : 0;
+    }
+    return true;
+}
 bool sw_pipe_clear(uint8_t*, uint64_t, const pipe::State&, const pipe::Clear&) { return false; }
 } // namespace gpu::sw
 
@@ -1216,6 +1226,39 @@ void test_mock_gp_pp_submission() {
         desktop.scanout_dma = 0x50000000;
         desktop.scanout_span = 8u << 20;
         constexpr gpu::pipe::Rect window{0, 0, 64, 64};
+        // A color-only clear can remain on the GPU until read by the host.
+        // A replacement must discard the old region and preserve its margins.
+        {
+            std::vector<uint32_t> pixels(96 * 64, 0x12345678);
+            auto rect = batched;
+            auto& c = rect.color[0];
+            c.mem = {uintptr_t(pixels.data()), pixels.size() * 4u};
+            c.width = 96;
+            c.height = 64;
+            c.pitch = 96 * 4;
+            c.fmt = abi::PipeFmt::kB8G8R8A8Unorm;
+            rect.zs = {};
+            rect.scissor_en = true;
+            rect.scissor = {16, 16, 64, 32};
+            rect.blend[0].color_mask = 15;
+            gpu::pipe::Clear op{};
+            op.mask = abi::kPipeClearColor;
+            op.color[0] = op.color[3] = 1;
+            CHECK(M::clear(&desktop, rect, op) == M::Result::kSubmitted);
+            CHECK(pixels[16 * 96 + 16] == 0x12345678);
+            op.color[0] = 0;
+            op.color[2] = 1;
+            CHECK(M::clear(&desktop, rect, op) == M::Result::kSubmitted);
+            CHECK(pixels[16 * 96 + 16] == 0x12345678);
+            CHECK(M::resolve(&desktop, c.mem.vram, c.mem.size));
+            CHECK(pixels[16 * 96 + 16] == 0xff0000ff && pixels[47 * 96 + 79] == 0xff0000ff);
+            CHECK(pixels[16 * 96 + 15] == 0x12345678 && pixels[48 * 96 + 16] == 0x12345678);
+            rect.blend[0].color_mask = 7;
+            CHECK(M::clear(&desktop, rect, op) == M::Result::kDeclined);
+            rect.blend[0].color_mask = 15;
+            rect.scissor.w = 63;
+            CHECK(M::clear(&desktop, rect, op) == M::Result::kDeclined);
+        }
         CHECK(!M::can_seed_frames(desktop, {0, 0, 1920, 1080}));
         for (unsigned h : {1080u, 1081u}) {
             desktop.height = h;

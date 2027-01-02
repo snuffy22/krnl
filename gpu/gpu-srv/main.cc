@@ -771,6 +771,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     uint64_t next_display_poll = 0;
     uint64_t present_deadline = 0;
+    bool retained_present = false;
     constexpr uint32_t kRestMs = 50; // longer than a frame
     constexpr uint32_t kHeldMs = 1;  // until it looks again whether the GPU finished work of a held client
     if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
@@ -805,7 +806,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // to submit its next stream, but also retire the last image on idle.
         if (!busy && dev && dev->pipe_finish_present) {
             const uint64_t now = usr::clock_us(ring);
-            if (!present_deadline) present_deadline = now + 48000;
+            if (!present_deadline) present_deadline = now + (dev->pipe_idle_present ? 16000 : 48000);
             const uint32_t ms = now < present_deadline ? (present_deadline - now + 999) / 1000 : 1;
             if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > ms) {
                 recv.op_flags = abi::kIpcRecvTimeout;
@@ -834,13 +835,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // its original idle deadline even under continuous monitoring.
         const bool status = r > 0 && ep == ep_ctl && (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) ||
                                                      msg.op == static_cast<uint32_t>(abi::OpCode::kClose));
-        if (!status) present_deadline = 0;
+        if (!status && r > 0) present_deadline = 0, retained_present = false;
         if (dev && dev->pipe_finish_present &&
             (usr::stop_requested() || (r <= 0 && !busy) ||
              (status && present_deadline && usr::clock_us(ring) >= present_deadline) ||
              (r > 0 && !status && (ep != ep_drm || msg.op == static_cast<uint32_t>(abi::OpCode::kClose))))) {
-            present_deadline = 0;
-            (void)dev->pipe_finish_present(dev);
+            // At low frame rates, rebuilding the window on each idle
+            // timeout copies megabytes of otherwise unchanged pixels.
+            // Display the last frame promptly and release on a longer idle.
+            const bool idle = !usr::stop_requested() && (r <= 0 || status);
+            if (idle && !retained_present && dev->pipe_idle_present && dev->pipe_idle_present(dev)) {
+                present_deadline = usr::clock_us(ring) + 250000;
+                retained_present = true;
+            } else if (!idle || !retained_present || usr::clock_us(ring) >= present_deadline) {
+                present_deadline = 0;
+                retained_present = false;
+                (void)dev->pipe_finish_present(dev);
+            }
         }
         if (irq_wake && r <= 0) dev->hw_irq(dev);
         // Display-latched flips (fence == 0) advance non-blockingly at the top

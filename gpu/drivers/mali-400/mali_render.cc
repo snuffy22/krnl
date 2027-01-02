@@ -736,6 +736,9 @@ static bool post_pixels(FbDev* display, Mali400::Batch& jobs, bool present, P::M
     if (present) ++posted_frames;
     else ++posted_splits;
     display->pipe_finish_present = release_present;
+    display->pipe_idle_present = [](FbDev* d) {
+        return frames.active() && finish_present(d) && frames.submit(d, true) && frames.retire(d);
+    };
     return true;
 }
 
@@ -1144,6 +1147,25 @@ bool append_depth_clear(const P::State& st, const P::Rect& r, float depth) {
 
 Result clear(FbDev* display, const P::State& st, const P::Clear& op) {
     const auto& z = st.zs;
+    // A 2D compositor replaces the complete clipped color region without
+    // binding a depth buffer. Keep that clear on the PP until presentation.
+    if (device.ready && !display->pipe_draw && st.ncolor == 1 && !z.valid() && !st.stencil.valid() &&
+        op.mask == abi::kPipeClearColor && st.blend[0].color_mask == 15 && P::target_samples(st) == 1 &&
+        st.views == 1 && st.color[0].fmt == abi::PipeFmt::kB8G8R8A8Unorm) {
+        const auto& c = st.color[0];
+        const auto r = st.scissor_en ? st.scissor : P::Rect{0, 0, c.width, c.height};
+        uint8_t pixel[16];
+        if (!raster32::valid_surface(c) || !r.w || !r.h || r.x >= c.width || r.y >= c.height ||
+            r.w > c.width - r.x || r.h > c.height - r.y || r.w % 64 || r.h % kTileSize ||
+            c.mem.size <= kPageBytes || overlaps(c.mem, reinterpret_cast<uintptr_t>(display->pixels), display->fb_bytes) ||
+            !gpu::sw::sw_pack_clear(abi::PipeFmt::kR8G8B8A8Unorm, op, pixel)) return Result::kDeclined;
+        if (!flush_pass(display, false, nullptr) || !finish_present(display)) return Result::kFailed;
+        prepare_color_clear(st, op, r);
+        color_clear = {c, r, abi::rd_le32(pixel)};
+        if (defer_color(display, c, op)) return Result::kSubmitted;
+        color_clear.surface = {};
+        return Result::kDeclined;
+    }
     // Client-mapped depth surfaces can be modified without bo_view.
     // The server only permits such surfaces in its one-page SHM path.
     if (!device.ready || !raster32::valid_surface(z) || z.fmt != abi::PipeFmt::kZ24UnormS8Uint ||

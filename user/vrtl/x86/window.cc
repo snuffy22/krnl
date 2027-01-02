@@ -131,6 +131,14 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
     _surf_w = _gpu_scale ? surf_w : width;
     _surf_h = _gpu_scale ? surf_h : height;
     _surf_fmt = filter_active ? abi::Fmt2d::kXrgb8888 : _req_fmt;
+    // On a tile renderer, flipping a scanout buffer can force the entire
+    // color attachment back through host memory. Present a private aligned
+    // target instead, leaving the margins of the display untouched.
+    if (_session < 0 && _pipe_filter.ready() && (_drm.caps & abi::kDrmCapPrivateWindow) &&
+        _filter_spec.kind == media::FilterKind::Nearest && _filter_spec.stage == media::FilterStage::Fragment &&
+        width >= 64u && width <= 2048u && height >= 16u && height <= 1280u &&
+        width <= _drm.width && height <= _drm.height && ((width & ~63u) * height / width >= 16u))
+        _surface = _drm.create(abi::Fmt2d::kXrgb8888, _drm.width, _drm.height);
     const bool need_surface = _session >= 0 || !_pipe_filter.ready();
     if (need_surface) {
         const uint32_t surf_flags = (_pipe_filter.ready() && _session >= 0 && (_drm.caps & abi::kDrmCapPipeHw) != 0)
@@ -149,7 +157,7 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
         // Allocate double/triple-buffered full-screen VRAM scanout BOs for zero-copy hardware page flips
         // (avoids single-buffered front-buffer tearing, synchronous 3D flush stalls, and CPU vblank busy-spins).
         _flip_count = _flip_idx = 0;
-        if ((_drm.caps & abi::kDrmCapPageFlip) != 0 && _drm.width && _drm.height) {
+        if ((!_pipe_filter.ready() || !_surface) && (_drm.caps & abi::kDrmCapPageFlip) != 0 && _drm.width && _drm.height) {
             for (uint32_t i = 0; i < 3u; ++i) {
                 abi::DrmReq q{};
                 q.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
@@ -280,6 +288,17 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
     //  1. GPU hardware or gpu-srv Rivr-JIT shader/compute path via DrmPipeVideoFilter (zero CPU readback).
     //  2. Software / custom JIT callback fallback via SwVideoFilter.
     if (_pipe_filter.ready()) {
+        const bool private_target = !_window && _surface;
+        // DOS often rewrites identical pixels between visible changes.
+        if (private_target && !dirty.active) {
+            if (!_fresh && !_shown_stale && _shown.size() == total_bytes && !memcmp(_shown.data(), src_bytes, total_bytes))
+                return true;
+            _shown.resize(total_bytes);
+            memcpy(_shown.data(), src_bytes, total_bytes);
+            _shown_stale = false;
+        } else if (private_target) {
+            _shown_stale = true;
+        }
         bool src_created = false;
         const uint32_t src_tex = _pipe_filter.ensure_source(_drm, p.width, p.height, p.format, &src_created);
         if (!src_tex) return false;
@@ -302,7 +321,16 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
         uint32_t y0 = _window ? 0u : (_drm.height - h) / 2u;
         // Keep bare-console HW-pipe active rect 16-px tile-aligned so tile GPUs accept scissored kPipeClear
         // without CPU clear fallback or background loadback.
-        if (!_window && (_drm.caps & abi::kDrmCapPipeHw) != 0) {
+        if (private_target) {
+            // A 64-pixel pitch and 16-row tiles allow one linear Mali pass.
+            // Fit the guest aspect ratio to the closest tile row, including
+            // nonstandard VGA timings that do not produce a 4:3 picture.
+            w &= ~63u;
+            const uint32_t rows = (w * h + 8u * _width) / (16u * _width);
+            h = rows * 16u <= h ? rows * 16u : h & ~15u;
+            x = ((_drm.width - w) / 2u) & ~15u;
+            y0 = (_drm.height - h) / 2u;
+        } else if (!_window && (_drm.caps & abi::kDrmCapPipeHw) != 0) {
             if ((x & 15u) != 0u) x &= ~15u;
             if ((y0 & 15u) != 0u) y0 &= ~15u;
             if ((w & 15u) != 0u) {
@@ -315,14 +343,14 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
             }
         }
         // Double/triple-buffered flip BOs hold an older frame, so always draw the full active rect with clear_dst=true.
-        const bool draw_full = double_buf || need_full;
+        const bool draw_full = double_buf || need_full || private_target;
         const uint32_t pad_sy0 = draw_full ? 0u : (sy0 > 2u ? sy0 - 2u : 0u);
         const uint32_t pad_sy1 = draw_full ? p.height : (sy1 + 2u < p.height ? sy1 + 2u : p.height);
         const uint32_t dy0 = draw_full ? 0u : static_cast<uint32_t>(uint64_t{pad_sy0} * h / p.height);
         const uint32_t dy1_raw = draw_full ? h : static_cast<uint32_t>((uint64_t{pad_sy1} * h + p.height - 1u) / p.height);
         const uint32_t dy = dy0 < h ? dy0 : h, dy1 = dy1_raw < h ? dy1_raw : h, dh = dy1 > dy ? dy1 - dy : 0u;
         if (!dh) return true;
-        const uint32_t dst_handle = _window ? _surface : (double_buf ? _flip_bo[_flip_idx] : abi::kDrmHandleScanout);
+        const uint32_t dst_handle = _surface ? _surface : (double_buf ? _flip_bo[_flip_idx] : abi::kDrmHandleScanout);
         if (double_buf) _flip_idx = (_flip_idx + 1u) % _flip_count;
         const bool clear_dst = (dy == 0u && dh == h);
         if (!_pipe_filter.emit(_drm, dst_handle, src_tex, p.width, p.height,
@@ -338,7 +366,7 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
             _drm.end();
         } else {
             _drm.begin(abi::GpuCmdOp::kPresent);
-            _drm.put(abi::kDrmHandleScanout, x, y0 + dy, w, dh, 0u);
+            _drm.put(dst_handle, x, y0 + dy, w, dh, 0u);
             _drm.end();
         }
         return _drm.submit() == 0;

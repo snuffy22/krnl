@@ -360,6 +360,9 @@ struct FbDev {
     // The driver owns all inputs and sets pipe_finish_present while busy.
     decltype(pipe_raster_present) pipe_post_present = nullptr;
     bool (*pipe_finish_present)(FbDev*) = nullptr;
+    // On idle, retire a posted frame without dismantling the scanout
+    // buffers. Return true to keep them briefly for the next frame.
+    bool (*pipe_idle_present)(FbDev*) = nullptr;
     // A host raster driver may retain native tiles between draws.
     // Resolve overlaps before any other access to the linear host range.
     bool (*pipe_resolve_host)(FbDev*, uintptr_t start, uint64_t bytes) = nullptr;
