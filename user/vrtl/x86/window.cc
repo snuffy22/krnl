@@ -250,7 +250,10 @@ void Window::fit(Picture& p, uint32_t& out_w, uint32_t& out_h) const {
     if (_session < 0 && (_drm.caps & abi::kDrmCapComposite)) {
         const uint32_t nom_w = p.width * p.sx, nom_h = p.height * p.sy;
         // Classic VGA modes (320x200, 640x350, 640x400, 720x400) were displayed at 4:3 on CRTs.
-        const bool crt43 = (nom_w == 640u && (nom_h == 350u || nom_h == 400u)) || (nom_w == 720u && nom_h == 400u);
+        // Some 320-wide VGA games (Jazz Jackrabbit) shorten the visible area by one
+        // doubled row. Keep the CRT aspect even when raster effects expand the rows.
+        const bool short_vga = p.width == 320u && nom_h == 398u;
+        const bool crt43 = (nom_w == 640u && (nom_h == 350u || nom_h == 400u || short_vga)) || (nom_w == 720u && nom_h == 400u);
         const uint32_t aw = crt43 ? 4u : nom_w, ah = crt43 ? 3u : nom_h;
         if (uint64_t{_drm.width} * ah > uint64_t{_drm.height} * aw) {
             out_h = _drm.height;
